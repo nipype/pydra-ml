@@ -9,6 +9,7 @@ import numpy as np
 from imblearn.pipeline import Pipeline
 from pydra.utils.hash import Cache, register_serializer
 from sklearn.base import BaseEstimator
+from sklearn.utils.metaestimators import available_if
 
 PICKLE_PROTOCOL = 5  # pinned so the digest does not follow the interpreter's default
 
@@ -77,6 +78,34 @@ def _mark_fit(pipe):
     """Record a digest of the fitted state, which identifies the model to pydra."""
     pipe.fit_digest_ = _fit_digest(pipe)
     return pipe
+
+
+def _restamped(name):
+    """A ``Pipeline`` fit method that restamps ``fit_digest_`` after fitting."""
+
+    def method(self, *args, **params):
+        result = getattr(super(StampedPipeline, self), name)(*args, **params)
+        _mark_fit(self)
+        return result
+
+    method.__name__ = name
+    return available_if(lambda self: hasattr(super(StampedPipeline, self), name))(
+        method
+    )
+
+
+class StampedPipeline(Pipeline):
+    """imblearn Pipeline whose ``fit_digest_`` is refreshed by every fit and
+    dropped by ``set_params``."""
+
+    fit = _restamped("fit")
+    fit_transform = _restamped("fit_transform")
+    fit_predict = _restamped("fit_predict")
+    fit_resample = _restamped("fit_resample")
+
+    def set_params(self, **params):
+        self.__dict__.pop("fit_digest_", None)
+        return super().set_params(**params)
 
 
 @register_serializer
@@ -248,7 +277,7 @@ def _tune_pipeline(pipe):
     combined = [
         {k: v for g in parts for k, v in g.items()} for parts in product(*grids)
     ]
-    return Pipeline(steps), combined
+    return StampedPipeline(steps), combined
 
 
 def _warn_if_tuning_resampled_rows(pipe):
@@ -312,7 +341,7 @@ def _fit_pipeline(
         )
         _fit_with_optional_target_weights(search, X, y, balance_target, target_n_bins)
         pipe = search.best_estimator_
-    return _mark_fit(pipe)
+    return pipe
 
 
 def build_pipeline(clf_info, categorical=False):
@@ -325,7 +354,7 @@ def build_pipeline(clf_info, categorical=False):
 
     :param clf_info: how to construct the classifier
     :param categorical: whether the features are a data frame with categories
-    :return: unfitted imblearn Pipeline
+    :return: unfitted StampedPipeline
     """
     from importlib import import_module
 
@@ -341,7 +370,7 @@ def build_pipeline(clf_info, categorical=False):
         return clf
 
     if not single:
-        return Pipeline([(step[1], to_instance(*step)) for step in clf_info])
+        return StampedPipeline([(step[1], to_instance(*step)) for step in clf_info])
 
     from sklearn.preprocessing import StandardScaler
 
@@ -359,7 +388,7 @@ def build_pipeline(clf_info, categorical=False):
         )
         imputer = SimpleImputer(add_indicator=True)
         steps = [("vectorize", vectorizer), ("impute", imputer)] + steps
-    return Pipeline(steps)
+    return StampedPipeline(steps)
 
 
 def _split_units(y, groups):

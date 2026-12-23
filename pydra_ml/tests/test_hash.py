@@ -176,3 +176,17 @@ def test_hash_distinguishes_array_dtype():
         for dtype in (bool, np.int8)
     ]
     assert hash_function(models[0]) != hash_function(models[1])
+
+
+def test_refit_replaces_stamp():
+    X = _data()
+    model = fit("stamped", "logistic", 0)
+    model.fit(X, X[:, 1] > 0)
+    assert hash_function(model) == hash_function(fit("stamped", "logistic", 1))
+
+
+def test_set_params_after_fit_changes_hash():
+    model = fit("stamped", "logistic", 0)
+    before = hash_function(model)
+    model.set_params(LogisticRegression__tol=0.5)
+    assert hash_function(model) != before

@@ -1,9 +1,16 @@
 #!/usr/bin/env python
 
+import hashlib
+import io
 import typing as ty
 
+import cloudpickle
+import numpy as np
 from imblearn.pipeline import Pipeline
 from pydra.utils.hash import Cache, register_serializer
+from sklearn.base import BaseEstimator
+
+PICKLE_PROTOCOL = 5  # pinned so the digest does not follow the interpreter's default
 
 
 class Data:
@@ -40,12 +47,30 @@ def unwrap(value):
     return value.value if isinstance(value, Data) else value
 
 
-def _fit_digest(pipe):
-    import hashlib
+class _ContentPickler(cloudpickle.Pickler):
+    """Pickler whose bytes depend only on content, not object identity or memory layout."""
 
-    import cloudpickle
+    def __init__(self, file):
+        super().__init__(file, protocol=PICKLE_PROTOCOL)
+        self.fast = True  # no memo: shared and distinct equal objects pickle alike
 
-    return hashlib.sha256(cloudpickle.dumps(pipe)).hexdigest()
+    def reducer_override(self, obj):
+        if type(obj) is not np.ndarray:
+            return super().reducer_override(obj)
+        if obj.dtype.hasobject:
+            values = obj.ravel().tolist()
+        else:
+            values = np.ascontiguousarray(obj).tobytes()
+        return np.ndarray, (obj.dtype, obj.shape, values)
+
+
+def _fit_digest(estimator):
+    """Digest of an estimator's class, parameters and fitted state, without its stamp."""
+    state = estimator.__getstate__()
+    state = {k: v for k, v in state.items() if k != "fit_digest_"}
+    buffer = io.BytesIO()
+    _ContentPickler(buffer).dump((type(estimator), state))
+    return hashlib.sha256(buffer.getvalue()).hexdigest()
 
 
 def _mark_fit(pipe):
@@ -55,11 +80,10 @@ def _mark_fit(pipe):
 
 
 @register_serializer
-def bytes_repr_Pipeline(obj: Pipeline, cache: Cache):
-    # str(obj) shows only the settings, so models fit on different targets or
-    # with different weights would share cached SHAP and importance results.
+def bytes_repr_estimator(obj: BaseEstimator, cache: Cache):
+    """Hash an estimator by its fit digest: the stamp if set, else computed."""
     digest = getattr(obj, "fit_digest_", None) or _fit_digest(obj)
-    yield f"imblearn.pipeline.Pipeline:{digest}".encode()
+    yield f"sklearn.base.BaseEstimator:{digest}".encode()
 
 
 def _take(X, index):

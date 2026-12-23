@@ -7,8 +7,8 @@ import os
 import typing as ty
 import warnings
 
-from fileformats.generic import File
 import pandas as pd
+from fileformats.generic import File
 from pydra.compose import python, workflow
 from pydra.engine import Submitter
 from sklearn.base import is_classifier

@@ -143,7 +143,6 @@ def _categorical_columns(data, X, categorical_vars):
     return names
 
 
-
 def read_file(
     filename, x_indices=None, target_vars=None, group=None, categorical_vars=None
 ):

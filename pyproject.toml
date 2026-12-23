@@ -25,6 +25,7 @@ classifiers = [
 ]
 dependencies = [
     "pydra >= 1.0a10",
+    "fileformats",
     "psutil",
     "scikit-learn",
     "imbalanced-learn",

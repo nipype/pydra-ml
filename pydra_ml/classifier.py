@@ -5,6 +5,7 @@ import itertools
 import os
 import typing as ty
 
+from fileformats.generic import File
 from pydra.compose import python, workflow
 from pydra.engine import Submitter
 
@@ -27,7 +28,7 @@ from .tasks import (
     outputs={"X": ty.Any, "Y": ty.Any, "groups": ty.Any, "feature_names": ty.Any}
 )
 def ReadFile(
-    filename: ty.Any,
+    filename: File,
     x_indices: ty.Any = None,
     target_vars: ty.Any = None,
     group: ty.Any = None,
@@ -152,7 +153,7 @@ def CreateModel(
     }
 )
 def MLWorkflow(
-    filename: ty.Any,
+    filename: File,
     x_indices: ty.Any,
     target_vars: ty.Any,
     group_var: ty.Any,

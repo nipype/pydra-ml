@@ -80,9 +80,9 @@ pydraml -s specification.json -p dask "address=tcp://host:8786"
   `unwrap` in the task that uses them. pydra compares inputs with `!=` when it reports a
   failed task; a bare array breaks that and leaves the run waiting forever.
 - Estimators are identified to pydra by a content digest of their class, parameters and
-  fitted state (`tasks._fit_digest`). Pipelines from `build_pipeline` are `StampedPipeline`s,
-  which store it as `fit_digest_` after every fit and drop it in `set_params`; refitting a
-  single step in place does not refresh the stamp.
+  fitted state (`tasks._fit_digest`). `_fit_pipeline` stores it as `fit_digest_` once fitting
+  is done; `StampedPipeline` (what `build_pipeline` returns) drops it on every fit and in
+  `set_params`. Refitting a single step in place does not drop it.
 - Features are a float array, or a data frame with float and category columns when the
   spec sets `categorical_vars`.
 

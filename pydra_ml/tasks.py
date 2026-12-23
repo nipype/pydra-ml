@@ -80,13 +80,12 @@ def _mark_fit(pipe):
     return pipe
 
 
-def _restamped(name):
-    """A ``Pipeline`` fit method that restamps ``fit_digest_`` after fitting."""
+def _unstamping(name):
+    """A ``Pipeline`` fit method that drops ``fit_digest_`` before fitting."""
 
     def method(self, *args, **params):
-        result = getattr(super(StampedPipeline, self), name)(*args, **params)
-        _mark_fit(self)
-        return result
+        self.__dict__.pop("fit_digest_", None)
+        return getattr(super(StampedPipeline, self), name)(*args, **params)
 
     method.__name__ = name
     return available_if(lambda self: hasattr(super(StampedPipeline, self), name))(
@@ -95,13 +94,13 @@ def _restamped(name):
 
 
 class StampedPipeline(Pipeline):
-    """imblearn Pipeline whose ``fit_digest_`` is refreshed by every fit and
-    dropped by ``set_params``."""
+    """imblearn Pipeline whose ``fit_digest_`` stamp is dropped by every fit and by
+    ``set_params``; `_fit_pipeline` sets it once fitting is done."""
 
-    fit = _restamped("fit")
-    fit_transform = _restamped("fit_transform")
-    fit_predict = _restamped("fit_predict")
-    fit_resample = _restamped("fit_resample")
+    fit = _unstamping("fit")
+    fit_transform = _unstamping("fit_transform")
+    fit_predict = _unstamping("fit_predict")
+    fit_resample = _unstamping("fit_resample")
 
     def set_params(self, **params):
         self.__dict__.pop("fit_digest_", None)
@@ -341,7 +340,7 @@ def _fit_pipeline(
         )
         _fit_with_optional_target_weights(search, X, y, balance_target, target_n_bins)
         pipe = search.best_estimator_
-    return pipe
+    return _mark_fit(pipe)
 
 
 def build_pipeline(clf_info, categorical=False):

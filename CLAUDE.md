@@ -7,11 +7,15 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ### Install for development (using uv)
 ```bash
 uv venv .venv
-uv pip install --pre -e ".[dev]"
+uv pip install -e ".[dev]"
 ```
+
+pydra is pinned to a commit in `[tool.uv.sources]` (the engine senselab vendors on its
+`2x/phase-4` branch; see `senselab_core/vendor/pydra/SOURCE.json` there).
 
 ### Run tests
 ```bash
+uv run pytest pydra_ml -s
 uv run pytest pydra_ml/tests/test_classifier.py -s
 # Single test
 uv run pytest pydra_ml/tests/test_classifier.py::test_classifier -s
@@ -36,7 +40,7 @@ pydraml -s specification.json -p dask "address=tcp://host:8786"
 
 ### Module responsibilities
 
-- **`tasks.py`** — Pure Python functions wrapped as Pydra tasks: `read_file`, `gen_splits`, `train_test_kernel`, `calc_metric`, `get_feature_importance`, `get_permutation_importance`, `get_shap`, `create_model`.
+- **`tasks.py`** — Pure Python functions wrapped as Pydra tasks: `read_file`, `gen_splits`, `train_test_kernel`, `calc_metric`, `get_feature_importance`, `get_permutation_importance`, `get_shap`, `create_model`. `build_pipeline` turns a `clf_info` entry into a pipeline and is the only place that does so.
 
 - **`classifier.py`** — Builds and runs the Pydra workflow DAG (`gen_workflow`, `run_workflow`). The workflow splits on `clf_info` (one per classifier) and `permute` (true/false for null models), runs tasks in parallel, then combines results.
 
@@ -60,6 +64,15 @@ pydraml -s specification.json -p dask "address=tcp://host:8786"
 - `workflow.add(task, name="node_name")` inside `@workflow.define` functions adds nodes and returns lazy output proxies; explicit names are required for cross-node combiners.
 - `Submitter(worker="debug", cache_root=path)` runs synchronously for testing; `worker="cf"` for parallel production use.
 - `gen_workflow()` returns a `WorkflowSpec` dataclass (not the pydra task directly) to bundle the cache dir and inputs metadata needed by `run_workflow`.
+
+### Passing data between tasks
+
+- Wrap arrays and data frames in `tasks.Data` before returning them from a task, and call
+  `unwrap` in the task that uses them. pydra compares inputs with `!=` when it reports a
+  failed task; a bare array breaks that and leaves the run waiting forever.
+- Fitted pipelines are identified to pydra by `fit_digest_`, set right after fitting.
+- Features are a float array, or a data frame with float and category columns when the
+  spec sets `categorical_vars`.
 
 ### Classifier specification format (JSON)
 

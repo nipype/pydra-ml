@@ -47,6 +47,13 @@ pydraml requires Python 3.11+.
 pip install pydra-ml
 ```
 
+This branch runs on a development version of pydra, pinned in `[tool.uv.sources]` in
+`pyproject.toml`. uv follows that pin; pip does not.
+
+```
+uv pip install "pydra-ml @ git+https://github.com/nipype/pydra-ml@BRANCH"
+```
+
 ## CLI usage
 
 This repo installs `pydraml` a CLI to allow usage without any programming.
@@ -93,7 +100,7 @@ With the plugin option you can use local multiprocessing
 $ pydraml -s ../classification_cancer_short-spec.json -p cf "n_procs=8"
 ```
 
-or execution via dask.
+or execution via dask, which needs a separate `pydra-workers-dask` plugin for your pydra version.
 
 ```
 $ pydraml -s ../classification_cancer_short-spec.json -p dask "address=tcp://192.168.1.154:8786"
@@ -109,6 +116,8 @@ will want to generate `x_indices` programmatically.
   named `group` to support `GroupShuffleSplit`, else each sample is treated as a
   group.
 - *x_indices*: Numeric (0-based) or string list of column names to use as input features. Careful with not including output or target variables here.
+- *categorical_vars* (optional): feature columns that hold categories, or `"auto"`. See
+  **Categorical columns** below.
 - *target_vars*: String list of target variable (at present only one is supported)
 - *group_var*: String to indicate column to use for grouping
 - *n_splits*: Number of shuffle split iterations to use
@@ -134,6 +143,37 @@ top first feature.
   target into when computing `balance_target` weights. Ignored if the target already
   has fewer unique values than this (e.g. a classification target), in which case
   weights are the exact inverse class frequency instead.
+
+## Categorical columns
+
+List the feature columns that hold categories in `categorical_vars`, by name or by
+0-based position in the file. They must also be in `x_indices`.
+
+```json
+"x_indices": ["age", "bmi", "site", "stage"],
+"categorical_vars": ["site", "stage"]
+```
+
+Use `"categorical_vars": "auto"` to select every feature column that is not numeric.
+Categories stored as numbers, such as a stage coded 1 to 4, must be listed by name.
+
+- **A single model**, such as `["sklearn.svm", "SVC", {}]`, is placed after
+  [skrub](https://skrub-data.org)'s `TableVectorizer`, mean imputation with
+  missing-value indicators, and scaling. Columns with fewer than 40 categories are
+  one-hot encoded; columns with more are encoded from the text of their labels.
+- **A list of steps** is used as written and receives a data frame, so its first step
+  must handle categories, for example `["skrub", "TableVectorizer"]`.
+- Every step is fit on the training rows of each split. A category that appears only in
+  the test rows is encoded as all zeros.
+- A missing category is encoded as its own level. pandas reads labels such as `NA`,
+  `None` and `null` in the CSV as missing.
+- SHAP and permutation importance are reported per original column. For data with
+  categories, SHAP uses up to 50 training rows as its background.
+- `feature_importance` (`coef_` and similar) has one value per encoded column. Get their
+  names from the fitted pipeline with `pipeline[:-1].get_feature_names_out()`.
+
+Without `categorical_vars`, the features are passed to the models unchanged, as before.
+See `examples/classification_mixed_spec.json`.
 
 ## `clf_info` specification
 
@@ -179,19 +219,31 @@ reject a continuous target); for a skewed regression target (e.g., rare extreme
 values), use the top-level `balance_target` option instead, which weights samples
 by inverse target-density rather than resampling.
 
+### Specs written for older scikit-learn releases
+
+These settings were removed from scikit-learn and are translated when a spec is read:
+
+- `penalty` in `LogisticRegression` and `LogisticRegressionCV` becomes `l1_ratio` or `l1_ratios`.
+- `normalize` in linear models is dropped with a warning when the model is given on its own,
+  because its features are already standardized. In a list of steps it is an error.
+
+A `penalty` inside a grid search must be changed to `l1_ratio` by hand.
+`SVC` with `"probability": true` works until scikit-learn 1.11.
+
 ## Example specification:
 
 ```
 {"filename": "breast_cancer.csv",
- "x_indices": ["radius_mean", "texture_mean","perimeter_mean", "area_mean", "smoothness_mean",
-       "compactness_mean", "concavity_mean", "concave points_mean",
-       "symmetry_mean", "fractal_dimension_mean", "radius_se",
-       "texture_se", "perimeter_se", "area_se", "smoothness_se",
-       "compactness_se", "concavity_se", "concave points_se",
-       "symmetry_se", "fractal_dimension_se", "radius_worst",
-       "texture_worst", "perimeter_worst", "area_worst",
-       "smoothness_worst", "compactness_worst", "concavity_worst",
-       "concave points_worst", "symmetry_worst", "fractal_dimension_worst"],
+ "x_indices": ["mean radius", "mean texture", "mean perimeter",
+       "mean area", "mean smoothness", "mean compactness",
+       "mean concavity", "mean concave points", "mean symmetry",
+       "mean fractal dimension", "radius error", "texture error",
+       "perimeter error", "area error", "smoothness error",
+       "compactness error", "concavity error", "concave points error",
+       "symmetry error", "fractal dimension error", "worst radius",
+       "worst texture", "worst perimeter", "worst area",
+       "worst smoothness", "worst compactness", "worst concavity",
+       "worst concave points", "worst symmetry", "worst fractal dimension"],
  "target_vars": ["target"],
  "group_var": null,
  "n_splits": 100,
@@ -204,7 +256,7 @@ by inverse target-density rather than resampling.
    ["sklearn.tree", "DecisionTreeClassifier", {"max_depth": 5}]],
  ["sklearn.ensemble", "RandomForestClassifier", {"n_estimators": 100}],
  ["sklearn.ensemble", "ExtraTreesClassifier", {"n_estimators": 100, "class_weight": "balanced"}],
- ["sklearn.linear_model", "LogisticRegressionCV", {"solver": "liblinear", "penalty": "l1"}],
+ ["sklearn.linear_model", "LogisticRegressionCV", {"solver": "liblinear", "l1_ratios": [1.0]}],
  ["sklearn.neural_network", "MLPClassifier", {"alpha": 1, "max_iter": 1000}],
  ["sklearn.svm", "SVC", {"probability": true},
   [{"kernel": ["rbf", "linear"], "C": [1, 10, 100, 1000]}]],
@@ -227,7 +279,6 @@ by inverse target-density rather than resampling.
 
 ## Output:
 The workflow will output:
-<<<<<<< HEAD
 - `results-{timestamp}.pkl` containing 1 list per model used. For example, if the `pkl` file is
 assigned to variable `results`, the models are accessed through `results[0]` to `results[N]`.
  If `permute: [false,true]` then it will output the model trained on the labels first (`results[0]`) and the model trained on the permuted labels second (`results[1]`). If there is an additional model, these will be accessed through `results[2]` (labels) and `results[3]` (permuted).
@@ -252,17 +303,6 @@ assigned to variable `results`, the models are accessed through `results[0]` to 
         `{'ml_wf.clf_info':['sklearn.linear_model', 'LogisticRegression', {'penalty': 'l2'}], 'ml_wf.permute': True}`
 
     - `pydra Result obj` accessed through `results[0][1].output`:
-=======
-- `results-{timestamp}.pkl` containing 1 list per model used. For example, if
-assigned to variable `results`, it is accessed through `results[0]` to `results[N]`
-(e.g., if `permute: [true,false]` then it will output the model trained on permuted labels first `results[0]` and the model trained on the labels
-second `results[1]`. If there is an additional model, these will be accessed through `results[2]` and `results[3]`).
-Each model contains:
-    - `dict` accessed through `results[0][0]` with model information:
-     `{'ml_wf.clf_info': ['sklearn.neural_network', 'MLPClassifier',
-         {'alpha': 1, 'max_iter': 1000}], 'ml_wf.permute': False}`
-    - `pydra Result obj` accessed through `results[0][1]` with attribute `output`
->>>>>>> ea2092bb5f199aa6ff83f25f863d3652f824f6af
       which itself has attributes:
         - `feature_names`: from the columns of the data csv.
 
@@ -362,7 +402,7 @@ Install repo in developer mode:
 ```
 git clone https://github.com/nipype/pydra-ml.git
 cd pydra-ml
-pip install -e .[dev]
+uv pip install -e '.[dev]'
 ```
 
 It is also useful to install pre-commit, which takes care of styling when

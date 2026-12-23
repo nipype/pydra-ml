@@ -1,0 +1,24 @@
+{"filename": "mixed_table.csv",
+ "x_indices": ["site", "age", "sex", "bmi", "stage", "lab"],
+ "categorical_vars": ["site", "sex", "stage"],
+ "target_vars": ["outcome"],
+ "group_var": "subject",
+ "n_splits": 4,
+ "test_size": 0.2,
+ "clf_info": [
+  ["sklearn.linear_model", "LogisticRegression", {}, {"C": [0.1, 1]}],
+  ["sklearn.ensemble", "HistGradientBoostingClassifier", {"max_iter": 50}],
+  [ ["skrub", "TableVectorizer"],
+    ["sklearn.impute", "SimpleImputer"],
+    ["imblearn.over_sampling", "SMOTE", {"random_state": 0}],
+    ["sklearn.ensemble", "RandomForestClassifier", {"n_estimators": 50, "random_state": 0}]
+  ]
+ ],
+ "permute": [false, true],
+ "gen_permutation_importance": true,
+ "permutation_importance_scoring": "roc_auc",
+ "gen_shap": true,
+ "nsamples": 64,
+ "plot_top_n_shap": 6,
+ "metrics": ["roc_auc_score", "balanced_accuracy_score"]
+}

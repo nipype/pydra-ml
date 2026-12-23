@@ -6,18 +6,126 @@ from imblearn.pipeline import Pipeline
 from pydra.utils.hash import Cache, register_serializer
 
 
+class Data:
+    """Holds an array or data frame passed between pydra tasks.
+
+    pydra compares task inputs with ``!=`` when it describes a failed task. A
+    bare array or data frame answers that elementwise, which raises inside
+    pydra's scheduler and leaves the run waiting forever. This holder compares
+    by identity, prints as one line, and is hashed by its contents.
+    """
+
+    def __init__(self, value):
+        self.value = value
+
+    def __repr__(self):
+        shape = getattr(self.value, "shape", len(self.value))
+        return f"<{type(self.value).__name__} {shape}>"
+
+    def __bytes_repr__(self, cache: Cache):
+        import joblib
+        import pandas as pd
+
+        yield b"pydra_ml.Data:"
+        if isinstance(self.value, pd.DataFrame):
+            for name, column in self.value.items():
+                yield f"{name}|{column.dtype.name}|".encode()
+                yield pd.util.hash_pandas_object(column, index=False).values.tobytes()
+        else:
+            yield joblib.hash(self.value).encode()
+
+
+def unwrap(value):
+    """Return the contents of a `Data` holder, or any other value unchanged."""
+    return value.value if isinstance(value, Data) else value
+
+
+def _fit_digest(pipe):
+    import hashlib
+
+    import cloudpickle
+
+    return hashlib.sha256(cloudpickle.dumps(pipe)).hexdigest()
+
+
+def _mark_fit(pipe):
+    """Record a digest of the fitted state, which identifies the model to pydra."""
+    pipe.fit_digest_ = _fit_digest(pipe)
+    return pipe
+
+
 @register_serializer
 def bytes_repr_Pipeline(obj: Pipeline, cache: Cache):
-    yield str(obj).encode()
+    # str(obj) shows only the settings, so models fit on different targets or
+    # with different weights would share cached SHAP and importance results.
+    digest = getattr(obj, "fit_digest_", None) or _fit_digest(obj)
+    yield f"imblearn.pipeline.Pipeline:{digest}".encode()
 
 
-def read_file(filename, x_indices=None, target_vars=None, group=None):
+def _take(X, index):
+    """Select rows by position from an array or a data frame."""
+    return X.iloc[index] if hasattr(X, "iloc") else X[index]
+
+
+def _model_input(X):
+    """Turn a single text column into the 1-D input text vectorizers expect."""
+    import numpy as np
+
+    if not hasattr(X, "iloc") and X.shape[1] == 1 and type(X[0][0]) is str:
+        return np.array([row[0] for row in X])
+    return X
+
+
+def _to_category(column):
+    """Convert a column to text categories, keeping missing values missing."""
+    import pandas as pd
+
+    present = column.notna()
+    values = column[present]
+    if pd.api.types.is_float_dtype(values) and (values % 1 == 0).all():
+        values = values.astype("int64")  # 1.0 and 1 name the same category
+    labels = pd.Series(None, index=column.index, dtype=object)
+    labels[present] = values.astype(str).astype(object)
+    return pd.Categorical(labels, categories=sorted(set(labels[present])))
+
+
+def _categorical_columns(data, X, categorical_vars):
+    """Resolve the ``categorical_vars`` spec entry to column names of X."""
+    from pandas.api.types import is_numeric_dtype
+
+    non_numeric = [c for c in X.columns if not is_numeric_dtype(X[c])]
+    if categorical_vars == "auto":
+        return non_numeric
+    if isinstance(categorical_vars, str):
+        raise ValueError(
+            'categorical_vars must be "auto" or a list of column names or '
+            f"positions, not {categorical_vars!r}"
+        )
+    names = [data.columns[c] if isinstance(c, int) else c for c in categorical_vars]
+    unknown = [c for c in names if c not in X.columns]
+    if unknown:
+        raise ValueError(f"categorical_vars not among the x_indices columns: {unknown}")
+    undeclared = [c for c in non_numeric if c not in names]
+    if undeclared:
+        raise ValueError(
+            f"columns {undeclared} are not numeric; add them to categorical_vars"
+        )
+    return names
+
+
+def read_file(
+    filename, x_indices=None, target_vars=None, group=None, categorical_vars=None
+):
     """Read a CSV data file
 
     :param filename: CSV filename containing a column header
     :param x_indices: integer or string indices
     :param target_vars: Target variables to use
     :param group: CSV column name containing grouping information
+    :param categorical_vars: names or 0-based positions of the feature columns
+        that hold categories, or "auto" for every feature column that is not
+        numeric. When given, the features are returned as a data frame with
+        float and category columns instead of an array.
     :return: Tuple containing train data, target data, groups, features
     """
     import pandas as pd
@@ -35,7 +143,95 @@ def read_file(filename, x_indices=None, target_vars=None, group=None):
     else:
         groups = data[group].values
     feature_names = list(X.columns)
-    return X.values, Y.values, groups, feature_names
+    if not categorical_vars:
+        return X.values, Y.values, groups, feature_names
+    categorical = _categorical_columns(data, X, categorical_vars)
+    X = pd.DataFrame(
+        {
+            c: _to_category(X[c]) if c in categorical else X[c].astype(float)
+            for c in X.columns
+        }
+    )
+    return X, Y.values, groups, feature_names
+
+
+def _update_params(module, name, params, single):
+    """Translate settings that recent scikit-learn releases removed.
+
+    :param single: whether the entry is a lone model, which `build_pipeline`
+        always places after a StandardScaler
+    :return: params accepted by current scikit-learn
+    """
+    import warnings
+
+    if not module.startswith("sklearn.linear_model"):
+        return params
+    params = dict(params)
+    if name.startswith("LogisticRegression") and "penalty" in params:
+        penalty = params.pop("penalty")
+        many = name.endswith("CV")
+        if penalty in ("l1", "l2"):
+            ratio = float(penalty == "l1")
+            params["l1_ratios" if many else "l1_ratio"] = [ratio] if many else ratio
+        elif penalty in (None, "none") and not many:
+            params["C"] = float("inf")
+        elif penalty != "elasticnet":
+            raise ValueError(f"{name} cannot use penalty={penalty!r}")
+    if "normalize" in params and (single or not params["normalize"]):
+        if params.pop("normalize"):
+            warnings.warn(
+                f"{name}: scikit-learn removed the 'normalize' setting. It is "
+                "ignored because the features are already standardized; a "
+                "RidgeCV alpha grid now has a different scale."
+            )
+    return params
+
+
+def build_pipeline(clf_info, categorical=False):
+    """Build the pipeline that a ``clf_info`` entry describes.
+
+    A list of steps is used as written. A single model gets a StandardScaler in
+    front and, for data with categorical columns, also skrub's TableVectorizer
+    and mean imputation with missing-value indicators. All steps are fit on
+    training rows only.
+
+    :param clf_info: how to construct the classifier
+    :param categorical: whether the features are a data frame with categories
+    :return: unfitted imblearn Pipeline
+    """
+    from importlib import import_module
+
+    single = not isinstance(clf_info[0], (list, tuple))
+
+    def to_instance(module, name, params=None, param_grid=None):
+        params = _update_params(module, name, params or {}, single)
+        clf = getattr(import_module(module), name)(**params)
+        if param_grid is not None:
+            from sklearn.model_selection import GridSearchCV
+
+            clf = GridSearchCV(clf, param_grid=param_grid)
+        return clf
+
+    if not single:
+        return Pipeline([(step[1], to_instance(*step)) for step in clf_info])
+
+    from sklearn.preprocessing import StandardScaler
+
+    steps = [("std", StandardScaler()), (clf_info[1], to_instance(*clf_info))]
+    if categorical:
+        from sklearn.impute import SimpleImputer
+        from sklearn.preprocessing import OneHotEncoder
+        from skrub import StringEncoder, TableVectorizer
+
+        # No drop="if_binary" (skrub's default): it would encode a category
+        # first seen in the test split as the reference category.
+        vectorizer = TableVectorizer(
+            low_cardinality=OneHotEncoder(handle_unknown="ignore", sparse_output=False),
+            high_cardinality=StringEncoder(random_state=0),
+        )
+        imputer = SimpleImputer(add_indicator=True)
+        steps = [("vectorize", vectorizer), ("impute", imputer)] + steps
+    return Pipeline(steps)
 
 
 def gen_splits(n_splits, test_size, X, Y, groups=None, random_state=0):
@@ -143,38 +339,11 @@ def train_test_kernel(
     :return: outputs, trained classifier with sample indices
     """
     import numpy as np
-    from imblearn.pipeline import Pipeline
 
-    def to_instance(clf_info):
-        mod = __import__(clf_info[0], fromlist=[clf_info[1]])
-        params = {}
-        if len(clf_info) > 2:
-            params = clf_info[2]
-        clf = getattr(mod, clf_info[1])(**params)
-        if len(clf_info) == 4:
-            from sklearn.model_selection import GridSearchCV
-
-            clf = GridSearchCV(clf, param_grid=clf_info[3])
-        return clf
-
-    if isinstance(clf_info[0], list):
-        # Process as a pipeline constructor
-        steps = []
-        for val in clf_info:
-            step = to_instance(val)
-            steps.append((val[1], step))
-        pipe = Pipeline(steps)
-    else:
-        clf = to_instance(clf_info)
-        from sklearn.preprocessing import StandardScaler
-
-        pipe = Pipeline([("std", StandardScaler()), (clf_info[1], clf)])
-
+    pipe = build_pipeline(clf_info, categorical=hasattr(X, "iloc"))
     train_index, test_index = train_test_split[split_index]
     y = y.ravel()
-    if type(X[0][0]) is str:
-        # it's loaded as bytes, so we need to decode as utf-8
-        X = np.array([str.encode(n[0]).decode("utf-8") for n in X])
+    X = _model_input(X)
     if permute:
         # Seeded by split_index so the permuted-label null model is
         # reproducible across runs (and so pydra's result caching, which
@@ -183,11 +352,12 @@ def train_test_kernel(
     else:
         y_train = y[train_index]
     _fit_with_optional_target_weights(
-        pipe, X[train_index], y_train, balance_target, target_n_bins
+        pipe, _take(X, train_index), y_train, balance_target, target_n_bins
     )
-    predicted = pipe.predict(X[test_index])
+    _mark_fit(pipe)
+    predicted = pipe.predict(_take(X, test_index))
     try:
-        predicted_proba = pipe.predict_proba(X[test_index])
+        predicted_proba = pipe.predict_proba(_take(X, test_index))
     except AttributeError:
         predicted_proba = None
     return (y[test_index], predicted, predicted_proba), (pipe, train_index, test_index)
@@ -324,13 +494,40 @@ def get_permutation_importance(
     pipe, train_index, test_index = model
     results = permutation_importance(
         pipe,
-        X[test_index],
+        _take(X, test_index),
         y[test_index].ravel(),
         scoring=permutation_importance_scoring,
         n_repeats=permutation_importance_n_repeats,
     )
     permutation_feature_importance = results.importances_mean
     return permutation_feature_importance
+
+
+def _encode_categories(X):
+    """Represent a data frame as numbers, with a function to undo it."""
+    import numpy as np
+    import pandas as pd
+
+    categories = {
+        c: X[c].cat.categories
+        for c in X.columns
+        if isinstance(X[c].dtype, pd.CategoricalDtype)
+    }
+    codes = np.column_stack(
+        [X[c].cat.codes if c in categories else X[c] for c in X.columns]
+    ).astype(float)
+
+    def decode(values):
+        columns = {}
+        for i, c in enumerate(X.columns):
+            columns[c] = values[:, i]
+            if c in categories:
+                columns[c] = pd.Categorical.from_codes(
+                    values[:, i].astype(int), categories=categories[c]
+                )
+        return pd.DataFrame(columns)
+
+    return codes, decode
 
 
 def get_shap(X, permute, model, gen_shap=False, nsamples="auto", l1_reg="aic"):
@@ -360,7 +557,16 @@ def get_shap(X, permute, model, gen_shap=False, nsamples="auto", l1_reg="aic"):
     else:
         predict_fn = pipe.predict
 
-    explainer = shap.KernelExplainer(predict_fn, shap.kmeans(X[train_index], 5))
+    if hasattr(X, "iloc"):
+        # KernelSHAP needs numbers: explain category codes and decode them
+        # before predicting. Averaging codes (k-means) would be meaningless, so
+        # the background is a sample of real training rows.
+        codes, decode = _encode_categories(X)
+        background = shap.sample(codes[train_index], 50, random_state=0)
+        explainer = shap.KernelExplainer(lambda x: predict_fn(decode(x)), background)
+        X = codes
+    else:
+        explainer = shap.KernelExplainer(predict_fn, shap.kmeans(X[train_index], 5))
     shaps = explainer.shap_values(
         X[test_index], nsamples=nsamples, l1_reg=l1_reg, silent=True
     )
@@ -381,33 +587,9 @@ def create_model(X, y, clf_info, permute, balance_target=False, target_n_bins=10
     :return: training error, classifier
     """
     import numpy as np
-    from imblearn.pipeline import Pipeline
 
-    def to_instance(clf_info):
-        mod = __import__(clf_info[0], fromlist=[clf_info[1]])
-        params = {}
-        if len(clf_info) > 2:
-            params = clf_info[2]
-        clf = getattr(mod, clf_info[1])(**params)
-        if len(clf_info) == 4:
-            from sklearn.model_selection import GridSearchCV
-
-            clf = GridSearchCV(clf, param_grid=clf_info[3])
-        return clf
-
-    if isinstance(clf_info[0], list):
-        # Process as a pipeline constructor
-        steps = []
-        for val in clf_info:
-            step = to_instance(val)
-            steps.append((val[1], step))
-        pipe = Pipeline(steps)
-    else:
-        clf = to_instance(clf_info)
-        from sklearn.preprocessing import StandardScaler
-
-        pipe = Pipeline([("std", StandardScaler()), (clf_info[1], clf)])
-
+    pipe = build_pipeline(clf_info, categorical=hasattr(X, "iloc"))
+    X = _model_input(X)
     y = y.ravel()
     if permute:
         # Seeded for reproducibility, same rationale as train_test_kernel.
@@ -415,5 +597,6 @@ def create_model(X, y, clf_info, permute, balance_target=False, target_n_bins=10
     else:
         y_fit = y
     _fit_with_optional_target_weights(pipe, X, y_fit, balance_target, target_n_bins)
+    _mark_fit(pipe)
     predicted = pipe.predict(X)
     return (y, predicted), pipe

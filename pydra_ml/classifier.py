@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 
 import dataclasses
+import hashlib
 import itertools
 import os
 import typing as ty
@@ -10,6 +11,7 @@ from pydra.engine import Submitter
 
 from .report import gen_report
 from .tasks import (
+    Data,
     calc_metric,
     create_model,
     gen_splits,
@@ -18,6 +20,7 @@ from .tasks import (
     get_shap,
     read_file,
     train_test_kernel,
+    unwrap,
 )
 
 # --- Pydra task definitions ---
@@ -31,8 +34,15 @@ def ReadFile(
     x_indices: ty.Any = None,
     target_vars: ty.Any = None,
     group: ty.Any = None,
+    categorical_vars: ty.Any = None,
+    file_digest: ty.Any = None,
 ) -> tuple[ty.Any, ty.Any, ty.Any, ty.Any]:
-    return read_file(filename, x_indices, target_vars, group)
+    # file_digest is unused here: as an input, it makes pydra read the file
+    # again when its contents change under the same name.
+    X, Y, groups, feature_names = read_file(
+        filename, x_indices, target_vars, group, categorical_vars
+    )
+    return Data(X), Data(Y), Data(groups), feature_names
 
 
 @python.define(
@@ -49,7 +59,7 @@ def GenSplits(
     Y: ty.Any,
     groups: ty.Any = None,
 ) -> tuple[ty.Any, ty.Any, ty.Any]:
-    return gen_splits(n_splits, test_size, X, Y, groups)
+    return gen_splits(n_splits, test_size, unwrap(X), unwrap(Y), unwrap(groups))
 
 
 @python.define(outputs={"output": ty.Any, "model": ty.Any})
@@ -64,8 +74,8 @@ def TrainTestKernel(
     target_n_bins: int = 10,
 ) -> tuple[ty.Any, ty.Any]:
     return train_test_kernel(
-        X,
-        y,
+        unwrap(X),
+        unwrap(y),
         train_test_split,
         split_index,
         clf_info,
@@ -102,8 +112,8 @@ def GetPermutationImportance(
     gen_permutation_importance: bool = True,
 ) -> ty.Any:
     return get_permutation_importance(
-        X,
-        y,
+        unwrap(X),
+        unwrap(y),
         permute,
         model,
         permutation_importance_n_repeats,
@@ -121,7 +131,7 @@ def GetShap(
     nsamples: ty.Any = "auto",
     l1_reg: ty.Any = "aic",
 ) -> ty.Any:
-    return get_shap(X, permute, model, gen_shap, nsamples, l1_reg)
+    return get_shap(unwrap(X), permute, model, gen_shap, nsamples, l1_reg)
 
 
 @python.define(outputs={"output": ty.Any, "model": ty.Any})
@@ -133,7 +143,9 @@ def CreateModel(
     balance_target: bool = False,
     target_n_bins: int = 10,
 ) -> tuple[ty.Any, ty.Any]:
-    return create_model(X, y, clf_info, permute, balance_target, target_n_bins)
+    return create_model(
+        unwrap(X), unwrap(y), clf_info, permute, balance_target, target_n_bins
+    )
 
 
 # --- Workflow definition ---
@@ -171,6 +183,8 @@ def MLWorkflow(
     plot_top_n_shap: ty.Any,
     balance_target: bool = False,
     target_n_bins: int = 10,
+    categorical_vars: ty.Any = None,
+    file_digest: ty.Any = None,
 ) -> tuple[ty.Any, ty.Any, ty.Any, ty.Any, ty.Any, ty.Any, ty.Any, ty.Any]:
     readcsv = workflow.add(
         ReadFile(
@@ -178,6 +192,8 @@ def MLWorkflow(
             x_indices=x_indices,
             target_vars=target_vars,
             group=group_var,
+            categorical_vars=categorical_vars,
+            file_digest=file_digest,
         ),
         name="readcsv",
     )
@@ -276,16 +292,38 @@ class WorkflowSpec:
     inputs: dict
 
 
+# Values for the optional spec keys.
+SPEC_DEFAULTS = {
+    "group_var": None,
+    "categorical_vars": None,
+    "gen_feature_importance": False,
+    "gen_permutation_importance": False,
+    "permutation_importance_n_repeats": 5,
+    "permutation_importance_scoring": None,
+    "gen_shap": False,
+    "nsamples": "auto",
+    "l1_reg": "aic",
+    "plot_top_n_shap": 16,
+    "balance_target": False,
+    "target_n_bins": 10,
+}
+
+
 def gen_workflow(inputs, cache_dir=None, cache_locations=None):
     """Build the ML workflow split over clf_info × permute combinations.
 
     Returns a WorkflowSpec that can be passed to run_workflow.
     """
+    inputs = {**SPEC_DEFAULTS, **inputs}
     clf_infos = inputs["clf_info"]
     permutes = inputs["permute"]
+    # tasks run in their own folders, so a relative name would not be found
+    filename = os.path.abspath(inputs["filename"])
+    with open(filename, "rb") as fp:
+        file_digest = hashlib.file_digest(fp, "sha256").hexdigest()
     # Construct with a placeholder scalar for clf_info/permute; .split() overrides them.
     wf = MLWorkflow(
-        filename=inputs["filename"],
+        filename=filename,
         x_indices=inputs["x_indices"],
         target_vars=inputs["target_vars"],
         group_var=inputs["group_var"],
@@ -302,8 +340,10 @@ def gen_workflow(inputs, cache_dir=None, cache_locations=None):
         nsamples=inputs["nsamples"],
         l1_reg=inputs["l1_reg"],
         plot_top_n_shap=inputs["plot_top_n_shap"],
-        balance_target=inputs.get("balance_target", False),
-        target_n_bins=inputs.get("target_n_bins", 10),
+        balance_target=inputs["balance_target"],
+        target_n_bins=inputs["target_n_bins"],
+        categorical_vars=inputs["categorical_vars"],
+        file_digest=file_digest,
     ).split(["clf_info", "permute"], clf_info=clf_infos, permute=permutes)
     return WorkflowSpec(wf=wf, cache_dir=cache_dir, inputs=inputs)
 
@@ -363,7 +403,9 @@ def run_workflow(spec, worker, worker_args, specfile="localspec"):
         cache_root=cache_dir,
         **worker_args,
     ) as sub:
-        result = sub(wf)
+        # Without raise_errors a failed run returns empty outputs, and the report
+        # fails later with an unrelated message.
+        result = sub(wf, raise_errors=True)
     os.chdir(cwd)
 
     import datetime

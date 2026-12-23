@@ -24,10 +24,14 @@ classifiers = [
     "Topic :: Scientific/Engineering",
 ]
 dependencies = [
-    "pydra >= 1.0a10",
+    "pydra >= 1.0a12",
     "psutil",
-    "scikit-learn",
+    "numpy",
+    "pandas",
+    "scipy",
+    "scikit-learn >= 1.9",
     "imbalanced-learn",
+    "skrub >= 0.10",
     "seaborn",
     "click",
     "shap",
@@ -59,6 +63,12 @@ test = [
 tests = ["pydra-ml[test]"]
 dev = ["pydra-ml[test]", "black", "pre-commit"]
 all = ["pydra-ml[doc,dev]"]
+
+# pydra 1.0 engine that senselab runs on (branch integration/senselab-r31, the
+# commit recorded in senselab_core/vendor/pydra/SOURCE.json on 2x/phase-4).
+# uv reads this for checkouts and for git installs of pydra-ml; pip ignores it.
+[tool.uv.sources]
+pydra = { git = "https://github.com/satra/pydra", rev = "767b47ee003215309db14d755f6c1e6388792164" }
 
 [tool.setuptools]
 include-package-data = true

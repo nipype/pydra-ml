@@ -7,7 +7,7 @@
  "test_size": 0.2,
  "clf_info": [
   ["sklearn.svm", "SVC", {"kernel": "linear"}],
-  ["sklearn.linear_model", "LogisticRegression", {"penalty": "l1", "solver":"liblinear"}]
+  ["sklearn.linear_model", "LogisticRegression", {"l1_ratio": 1.0, "solver": "liblinear"}]
  ],
  "permute": [false, true],
  "gen_feature_importance": true,

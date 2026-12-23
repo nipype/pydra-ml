@@ -1,13 +1,13 @@
 #!/usr/bin/env python
 
 import dataclasses
+import hashlib
 import itertools
 import os
 import typing as ty
 import warnings
 
 import pandas as pd
-from fileformats.generic import File
 from pydra.compose import python, workflow
 from pydra.engine import Submitter
 from sklearn.base import is_classifier
@@ -37,12 +37,15 @@ from .tasks import (
     outputs={"X": ty.Any, "Y": ty.Any, "groups": ty.Any, "feature_names": ty.Any}
 )
 def ReadFile(
-    filename: File,
+    filename: ty.Any,
     x_indices: ty.Any = None,
     target_vars: ty.Any = None,
     group: ty.Any = None,
     categorical_vars: ty.Any = None,
+    file_digest: ty.Any = None,
 ) -> tuple[ty.Any, ty.Any, ty.Any, ty.Any]:
+    # file_digest is unused here: as an input, it makes pydra read the file
+    # again when its contents change under the same name.
     X, Y, groups, feature_names = read_file(
         filename, x_indices, target_vars, group, categorical_vars
     )
@@ -212,7 +215,7 @@ def CreateModel(
     }
 )
 def MLWorkflow(
-    filename: File,
+    filename: ty.Any,
     x_indices: ty.Any,
     target_vars: ty.Any,
     group_var: ty.Any,
@@ -232,6 +235,7 @@ def MLWorkflow(
     balance_target: bool = False,
     target_n_bins: int = 10,
     categorical_vars: ty.Any = None,
+    file_digest: ty.Any = None,
     revised_statistics: bool = False,
     tuning_scoring: ty.Any = None,
     stratify: ty.Any = False,
@@ -244,6 +248,7 @@ def MLWorkflow(
             target_vars=target_vars,
             group=group_var,
             categorical_vars=categorical_vars,
+            file_digest=file_digest,
         ),
         name="readcsv",
     )
@@ -442,6 +447,8 @@ def gen_workflow(inputs, cache_dir=None, cache_locations=None):
     permutes = inputs["permute"]
     # tasks run in their own folders, so a relative name would not be found
     filename = os.path.abspath(inputs["filename"])
+    with open(filename, "rb") as fp:
+        file_digest = hashlib.file_digest(fp, "sha256").hexdigest()
     # Construct with a placeholder scalar for clf_info/permute; .split() overrides them.
     wf = MLWorkflow(
         filename=filename,
@@ -464,6 +471,7 @@ def gen_workflow(inputs, cache_dir=None, cache_locations=None):
         balance_target=inputs["balance_target"],
         target_n_bins=inputs["target_n_bins"],
         categorical_vars=inputs["categorical_vars"],
+        file_digest=file_digest,
         revised_statistics=inputs["revised_statistics"],
         tuning_scoring=inputs["tuning_scoring"],
         stratify=inputs["stratify"],

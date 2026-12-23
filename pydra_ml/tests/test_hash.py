@@ -23,7 +23,7 @@ from sklearn.pipeline import Pipeline as SkPipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.svm import SVC
 
-import pydra_ml.tasks  # noqa: F401  registers the estimator serializer
+from pydra_ml.tasks import _fit_pipeline, build_pipeline
 
 N_SAMPLES, N_FEATURES = 120, 3
 
@@ -45,16 +45,49 @@ STEPS = {
     "svc": lambda: [("std", StandardScaler()), ("clf", SVC())],
     "smote": lambda: [("smote", SMOTE(random_state=0)), ("clf", LogisticRegression())],
 }
-PIPELINES = {"sklearn": SkPipeline, "imblearn": ImbPipeline}
-CASES = [(p, s) for p in PIPELINES for s in STEPS if (p, s) != ("sklearn", "smote")]
+CLF_INFO = {
+    "logistic": ("sklearn.linear_model", "LogisticRegression"),
+    "random_forest": (
+        "sklearn.ensemble",
+        "RandomForestClassifier",
+        {"n_estimators": 3},
+    ),
+    "gradient_boosting": (
+        "sklearn.ensemble",
+        "GradientBoostingClassifier",
+        {"n_estimators": 3},
+    ),
+    "hist_gradient_boosting": (
+        "sklearn.ensemble",
+        "HistGradientBoostingClassifier",
+        {"max_iter": 3},
+    ),
+    "mlp": ("sklearn.neural_network", "MLPClassifier", {"max_iter": 5}),
+    "svc": ("sklearn.svm", "SVC"),
+}
+PIPELINES = {"sklearn": SkPipeline, "imblearn": ImbPipeline, "stamped": None}
+CASES = [
+    (p, s)
+    for p in PIPELINES
+    for s in STEPS
+    if (p, s) != ("sklearn", "smote") and (p != "stamped" or s in CLF_INFO)
+]
+
+
+def _data():
+    return np.random.RandomState(0).randn(N_SAMPLES, N_FEATURES)
 
 
 def make(pipeline, steps):
+    if pipeline == "stamped":
+        return build_pipeline(CLF_INFO[steps])
     return PIPELINES[pipeline](STEPS[steps]())
 
 
 def fit(pipeline, steps, column):
-    X = np.random.RandomState(0).randn(N_SAMPLES, N_FEATURES)
+    X = _data()
+    if pipeline == "stamped":
+        return _fit_pipeline(CLF_INFO[steps], X, X[:, column] > 0, seed=0)
     return make(pipeline, steps).fit(X, X[:, column] > 0)
 
 
@@ -121,7 +154,7 @@ def test_identical_fits_hash_equal_across_processes():
     assert hashes[0] == [hash_function(fit(p, s, 0)) for p, s in CASES]
 
 
-@pytest.mark.parametrize("pipeline", PIPELINES)
+@pytest.mark.parametrize("pipeline", ["sklearn", "imblearn"])
 def test_hash_ignores_array_memory_layout(pipeline):
     X = np.random.RandomState(0).randn(N_SAMPLES, N_FEATURES)
     view, copy = X[:, 0], np.ascontiguousarray(X[:, 0])
@@ -145,24 +178,26 @@ def test_hash_distinguishes_array_dtype():
     assert hash_function(models[0]) != hash_function(models[1])
 
 
+def test_refit_replaces_stamp():
+    X = _data()
+    model = fit("stamped", "logistic", 0)
+    model.fit(X, X[:, 1] > 0)
+    assert hash_function(model) == hash_function(fit("stamped", "logistic", 1))
+
+
+def test_set_params_after_fit_changes_hash():
+    model = fit("stamped", "logistic", 0)
+    before = hash_function(model)
+    model.set_params(LogisticRegression__tol=0.5)
+    assert hash_function(model) != before
+
+
 def _rewrite(csv, text, edit):
     """Write ``text`` to ``csv`` as the ``edit``-th in-place edit, each 1 s after the last."""
     csv.write_text(text)
     stat = csv.stat()
     # 1 s steps are coarser than any filesystem's mtime resolution
     os.utime(csv, ns=(stat.st_atime_ns, stat.st_mtime_ns + edit * 10**9))
-
-
-def test_read_file_sees_csv_edited_in_place(tmp_path):
-    from pydra_ml.classifier import ReadFile
-    from pydra_ml.tasks import unwrap
-
-    csv, cache, X = tmp_path / "data.csv", tmp_path / "cache", []
-    for edit, rows in enumerate((["1,2,0", "3,4,1"], ["5,6,0", "7,8,1"])):
-        _rewrite(csv, "\n".join(["a,b,target", *rows]) + "\n", edit)
-        task = ReadFile(filename=csv, x_indices=[0, 1], target_vars=("target",))
-        X.append(unwrap(task(cache_root=cache).X).tolist())
-    assert X == [[[1, 2], [3, 4]], [[5, 6], [7, 8]]]
 
 
 def test_workflow_sees_csv_edited_in_place(tmp_path, monkeypatch):

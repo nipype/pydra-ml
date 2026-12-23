@@ -3,6 +3,7 @@
  "target_vars": ["target"],
  "group_var": null,
  "n_splits": 4,
+ "n_permutations": 20,
  "test_size": 0.2,
  "clf_info": [
     ["sklearn.linear_model","RidgeCV",{"fit_intercept": true}],

@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from ..classifier import gen_workflow, run_workflow
+from ..classifier import _resolve_defaults, gen_workflow, run_workflow
 from ..report import (
     compute_pairwise_stats,
     corrected_interval,
@@ -282,7 +282,6 @@ def test_mostly_undefined_scores_give_no_result():
 
 
 def test_stratified_splits():
-    rng = np.random.RandomState(0)
     y = (np.arange(100) < 10).astype(int)
     X = np.zeros((100, 1))
     plain, _, _ = gen_splits(50, 0.2, X, y, list(range(100)))
@@ -290,18 +289,70 @@ def test_stratified_splits():
     splits, _, ratio = gen_splits(50, 0.2, X, y, list(range(100)), stratify=True)
     assert {y[test].sum() for _, test in splits} == {2}
     assert ratio == pytest.approx(0.25)
-
-    groups = np.repeat(np.arange(50), 2)
-    order = rng.permutation(100)
-    y, groups = y[order], groups[order]
-    splits, _, _ = gen_splits(20, 0.2, X, y, groups, stratify=True)
-    for train, test in splits:
-        assert not set(groups[train]) & set(groups[test])
-        assert len(train) + len(test) == 100
-        assert y[test].sum() == 2
-    assert len({tuple(test) for _, test in splits}) > 10
     with pytest.raises(ValueError, match="target with classes"):
-        gen_splits(2, 0.2, X, rng.normal(size=100), groups, stratify=True)
+        gen_splits(2, 0.2, X, np.random.normal(size=100), stratify=True)
+
+
+def test_stratified_splits_of_uneven_groups():
+    # StratifiedGroupKFold would return almost the same groups in every split.
+    rng = np.random.RandomState(0)
+    groups = np.repeat(np.arange(40), rng.randint(1, 30, 40))
+    order = rng.permutation(len(groups))
+    groups = groups[order]
+    y = (groups < 10).astype(int)
+    X = np.zeros((len(y), 1))
+    splits, _, _ = gen_splits(50, 0.2, X, y, groups, stratify=True)
+    times_tested = np.zeros(40)
+    for train, test in splits:
+        tested = np.unique(groups[test])
+        assert not set(groups[train]) & set(tested)
+        assert np.array_equal(np.sort(np.r_[train, test]), np.arange(len(y)))
+        assert (tested < 10).sum() == 2 and len(tested) == 8
+        times_tested[tested] += 1
+    assert times_tested.min() >= 2 and times_tested.max() <= 22
+
+
+def test_stratify_auto_falls_back():
+    groups = np.repeat(np.arange(20), 2)
+    y = np.arange(40) % 2
+    X = np.zeros((40, 1))
+    with pytest.raises(ValueError, match="one label per group"):
+        gen_splits(3, 0.2, X, y, groups, stratify=True)
+    with pytest.warns(UserWarning, match="not stratified"):
+        found, _, _ = gen_splits(3, 0.2, X, y, groups, stratify="auto")
+    plain, _, _ = gen_splits(3, 0.2, X, y, groups)
+    for a, b in zip(found, plain):
+        assert np.array_equal(a[1], b[1])
+
+
+def test_defaults(tmp_path):
+    path = tmp_path / "table.csv"
+    pd.DataFrame(
+        {"a": range(8), "y": [0, 1] * 4, "same": [0, 1] * 4, "mixed": [0, 0, 1, 1] * 2}
+    ).to_csv(path, index=False)
+
+    def settle(**changes):
+        inputs = {
+            "filename": str(path),
+            "target_vars": ["y"],
+            "clf_info": [FOREST],
+            "permute": [True, False],
+            "n_splits": 2,
+            **changes,
+        }
+        return _resolve_defaults(inputs)
+
+    found = settle()
+    assert found["revised_statistics"] is True
+    assert (found["stratify"], found["n_permutations"]) == ("auto", 1000)
+    assert settle(group_var="same")["n_permutations"] == 1000
+    assert settle(permute=[False])["n_permutations"] == 0
+    assert settle(n_permutations=5, permute=[False])["n_permutations"] == 5
+    with pytest.warns(UserWarning, match="varies within groups"):
+        assert settle(group_var="mixed")["n_permutations"] == 0
+    assert settle(group_var="mixed", n_permutations=5)["n_permutations"] == 5
+    regression = [("sklearn.linear_model", "Ridge", {})]
+    assert settle(clf_info=regression)["stratify"] is False
 
 
 @pytest.mark.parametrize("n_classes", [2, 3])
@@ -406,7 +457,7 @@ def test_tuning_scoring():
         train_test_kernel(*args, revised_statistics=True, tuning_scoring="not_a_metric")
     train_test_kernel(*args, revised_statistics=True, tuning_scoring="roc_auc")
     with pytest.raises(ValueError, match="revised_statistics"):
-        gen_workflow({"tuning_scoring": "roc_auc"})
+        gen_workflow({"tuning_scoring": "roc_auc", "revised_statistics": False})
 
 
 def test_importance_caches_follow_the_target(tmp_path, monkeypatch):
@@ -442,7 +493,7 @@ def test_revised_workflow(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     X, y = table()
     data = pd.DataFrame(X, columns=list("abcd")).assign(
-        target=y, person=np.arange(len(y)) // 2
+        target=y, person=np.arange(len(y)) // 4 * 2 + y.ravel()
     )
     data.to_csv("table.csv", index=False)
     inputs = {

@@ -5,13 +5,19 @@ import hashlib
 import itertools
 import os
 import typing as ty
+import warnings
 
+import pandas as pd
 from pydra.compose import python, workflow
 from pydra.engine import Submitter
+from sklearn.base import is_classifier
 
+from . import lgr
 from .report import gen_report
 from .tasks import (
     Data,
+    _split_units,
+    build_pipeline,
     calc_metric,
     create_model,
     gen_splits,
@@ -59,7 +65,7 @@ def GenSplits(
     X: ty.Any,
     Y: ty.Any,
     groups: ty.Any = None,
-    stratify: bool = False,
+    stratify: ty.Any = False,
 ) -> tuple[ty.Any, ty.Any, ty.Any]:
     return gen_splits(
         n_splits, test_size, unwrap(X), unwrap(Y), unwrap(groups), stratify=stratify
@@ -232,7 +238,7 @@ def MLWorkflow(
     file_digest: ty.Any = None,
     revised_statistics: bool = False,
     tuning_scoring: ty.Any = None,
-    stratify: bool = False,
+    stratify: ty.Any = False,
     n_permutations: int = 0,
 ) -> tuple[ty.Any, ty.Any, ty.Any, ty.Any, ty.Any, ty.Any, ty.Any, ty.Any, ty.Any]:
     readcsv = workflow.add(
@@ -387,13 +393,48 @@ SPEC_DEFAULTS = {
     "plot_top_n_shap": 16,
     "balance_target": False,
     "target_n_bins": 10,
-    # Corrections that change the numbers an existing spec produces. See
-    # "Revised statistics" in the README.
-    "revised_statistics": False,
+    # The next four change every result. See "Statistics" in the README.
+    "revised_statistics": True,
     "tuning_scoring": None,
-    "stratify": False,
-    "n_permutations": 0,
+    "stratify": "auto",
+    "n_permutations": None,
 }
+
+
+DEFAULT_PERMUTATIONS = 1000
+
+
+def _resolve_defaults(inputs):
+    """Fill in optional spec keys and settle those that depend on other keys."""
+    inputs = {**SPEC_DEFAULTS, **inputs}
+    if inputs["tuning_scoring"] and not inputs["revised_statistics"]:
+        raise ValueError('tuning_scoring needs "revised_statistics": true')
+    if inputs["stratify"] == "auto" and not all(
+        is_classifier(build_pipeline(clf_info)) for clf_info in inputs["clf_info"]
+    ):
+        inputs["stratify"] = False
+    if inputs["n_permutations"] is None:
+        # A null model was requested, and the test is valid.
+        wanted = True in inputs["permute"]
+        if wanted and inputs["group_var"] is not None:
+            columns = [inputs["group_var"], *inputs["target_vars"]]
+            data = pd.read_csv(inputs["filename"], usecols=columns)
+            _, labels = _split_units(data[columns[1]].values, data[columns[0]].values)
+            if labels is None:
+                wanted = False
+                warnings.warn(
+                    "The target varies within groups, so models are compared with "
+                    "chance by a corrected t-test instead of a permutation test."
+                )
+        inputs["n_permutations"] = DEFAULT_PERMUTATIONS if wanted else 0
+    if inputs["n_permutations"] and False in inputs["permute"]:
+        fits = inputs["n_permutations"] * inputs["n_splits"] * len(inputs["clf_info"])
+        lgr.info(
+            "The permutation test fits %d pipelines. "
+            'Set "n_permutations" to change this.',
+            fits,
+        )
+    return inputs
 
 
 def gen_workflow(inputs, cache_dir=None, cache_locations=None):
@@ -401,9 +442,7 @@ def gen_workflow(inputs, cache_dir=None, cache_locations=None):
 
     Returns a WorkflowSpec that can be passed to run_workflow.
     """
-    inputs = {**SPEC_DEFAULTS, **inputs}
-    if inputs["tuning_scoring"] and not inputs["revised_statistics"]:
-        raise ValueError('tuning_scoring needs "revised_statistics": true')
+    inputs = _resolve_defaults(inputs)
     clf_infos = inputs["clf_info"]
     permutes = inputs["permute"]
     # tasks run in their own folders, so a relative name would not be found

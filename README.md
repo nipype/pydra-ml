@@ -47,11 +47,11 @@ pydraml requires Python 3.11+.
 pip install pydra-ml
 ```
 
-This branch runs on a development version of pydra, pinned in `[tool.uv.sources]` in
-`pyproject.toml`. uv follows that pin; pip does not.
+For the pydra version that this package is developed with, use uv, which follows the pin in
+`[tool.uv.sources]` in `pyproject.toml`. pip does not.
 
 ```
-uv pip install "pydra-ml @ git+https://github.com/nipype/pydra-ml@BRANCH"
+uv pip install "pydra-ml @ git+https://github.com/nipype/pydra-ml@master"
 ```
 
 ## CLI usage
@@ -175,13 +175,27 @@ Categories stored as numbers, such as a stage coded 1 to 4, must be listed by na
 Without `categorical_vars`, the features are passed to the models unchanged, as before.
 See `examples/classification_mixed_spec.json`.
 
-## Revised statistics
+## Statistics
 
-`"revised_statistics": true` changes six calculations:
+Version 1.0 changed the default statistics, so results differ from those of earlier
+versions. To get the older ones, set:
 
-| Calculation | Default | Revised |
+```json
+"revised_statistics": false,
+"stratify": false,
+"n_permutations": 0
+```
+
+Results still differ for models with a `random_state` that the spec leaves unset, which were
+not repeatable before.
+
+### Corrections
+
+`revised_statistics` changes six calculations:
+
+| Calculation | `false` | `true` (default) |
 | --- | --- | --- |
-| Data model against null model | Mean score against the null model's scores in single splits. Very conservative. | One-sided corrected t-test on the per-split differences, with a Holm correction across models. |
+| Data model against null model | Mean score against the null model's scores in single splits. Very conservative. | One-sided corrected t-test on the per-split differences, with a Holm correction across models. Used where the permutation test is not. |
 | Holm correction between models | Each pair is counted twice. | Each pair is counted once. |
 | 95% interval across splits | The median is added to the scores before the percentiles are taken. | Percentiles of the scores alone. |
 | ROC AUC and average precision without `predict_proba` | Computed from predicted labels. | Computed from `decision_function`. |
@@ -193,17 +207,21 @@ run, under `null_model_test`.
 
 ### Permutation test
 
-With `"n_permutations": 1000`, the labels are shuffled 1000 times. Each time, every model is
+By default, the labels are shuffled 1000 times (`n_permutations`). Each time, every model is
 fit and scored on all splits, and the mean score is kept. The p-value is the share of these
 means that reach the mean score of the data model, counting the data model itself (Ojala &
 Garriga, 2010). It replaces the comparison with chance on the diagonal of the statistics
 figure, with a Holm correction across models.
 
 - The smallest possible p-value is `1 / (n_permutations + 1)`.
-- Each model needs `n_permutations * n_splits` extra fits.
-- If every group has a single label, labels are shuffled between groups. Otherwise rows are
-  shuffled, with a warning, because p-values are then too small if labels are more alike
-  within groups (15% false positives at the 0.05 level in one simulation).
+- Each model needs `n_permutations * n_splits` extra fits: 50,000 with 50 splits. The number
+  is shown when a run starts.
+- The example specs use 20 permutations to stay fast. Use at least 1000 for results you
+  report.
+- If every group has a single label, labels are shuffled between groups.
+- If labels vary within groups, the test is not valid: p-values are too small if labels are
+  more alike within groups (15% false positives at the 0.05 level in one simulation). The
+  corrected t-test is then used instead, unless the spec sets `n_permutations`.
 
 ### Undefined scores
 
@@ -257,16 +275,17 @@ for example with SMOTE:
   ]
 ```
 
-- *revised_statistics* (optional, default `false`): Boolean indicating whether to use the
-  corrections described in **Revised statistics** below. They change scores, intervals,
-  and p-values, so they are off unless requested.
+- *revised_statistics* (optional, default `true`): Boolean indicating whether to use the
+  corrections described in **Statistics** below.
 - *tuning_scoring* (optional): scikit-learn scoring name for grid searches, such as
   `"roc_auc"`. Needs `revised_statistics`.
-- *stratify* (optional, default `false`): Boolean indicating whether to keep class
-  proportions similar across splits. Groups stay together. With `group_var`, the test
-  fraction becomes 1/k for the nearest whole number k.
-- *n_permutations* (optional, default `0`): Number of complete runs with shuffled labels for
-  the comparison with chance. See **Permutation test** below.
+- *stratify* (optional, default `"auto"`): Whether to keep the same proportion of each class
+  in every split. `"auto"` does so if all models are classifiers and otherwise splits at
+  random; `true` raises an error where it is not possible; `false` turns it off. With
+  `group_var`, whole groups are drawn, which needs one label per group.
+- *n_permutations* (optional, default `1000`): Number of complete runs with shuffled labels
+  for the comparison with chance. It applies when `permute` includes `true`. Use a small
+  number, or `0`, while testing a spec. See **Permutation test** below.
 
 Alternatively, most scikit-learn classifiers accept a `class_weight` parameter
 (e.g., `{"class_weight": "balanced"}`) as a resampling-free way to handle
@@ -430,10 +449,9 @@ without null distribution trained on permuted labels)
     all pairs. The test allows for the overlap between splits but is slightly liberal: in
     simulations with two equal models at the 0.05 level, it rejected in about 7% to 8% of runs
     with 100 rows and 6% with 200.
-  - On the diagonal, each model is compared with its null model using an empirical p-value
-    (Definition 1 in Ojala & Garriga, 2010). It cannot go below `1 / (n_splits + 1)` and is
-    very conservative, so a large value is not evidence that a model performs at chance.
-    See **Revised statistics**.
+  - On the diagonal, each model is compared with chance by a permutation test, or by a
+    corrected t-test against its null model if there are no permutations. See
+    **Statistics**.
   - The numeric values are stored in a pickle with the same name.
 - `shap-{timestamp}` dir
     - SHAP values are computed for each prediction in each split's test set
@@ -455,6 +473,45 @@ without null distribution trained on permuted labels)
         - `summary_shap_{model_name}_{plot_top_n_shap}.png` contains SHAP value
         summary statistics for all features (set to 1.0) or only the top N most
         important features for better visualization.
+
+## Significance testing (experimental)
+
+`pydra_ml.sharp_test` compares two models with the SHARP (Split-HAlf RePeated) test of
+[Zeng et al. (2026)](https://doi.org/10.64898/2026.05.17.724301). Each repetition splits the
+data into two halves and cross-validates both models within each half. The two halves share
+no data, which allows the correlation between repetitions to be estimated rather than
+assumed, as the corrected t-test does.
+
+```python
+from pydra_ml.sharp_test import sharp_compare
+
+result = sharp_compare(
+    X, y,
+    clf_info_1=("sklearn.ensemble", "RandomForestClassifier", {"n_estimators": 100}),
+    clf_info_2=("sklearn.linear_model", "LogisticRegression"),
+    metric="roc_auc_score",
+    groups=groups,  # optional: keeps the rows of a group together
+    n_repeats=30,
+    n_folds=5,
+    experimental=True,
+)
+print(result.mean_diff, result.p_value, result.ci, result.rho)
+```
+
+Classifiers are stratified where possible. Metrics are computed as in the workflow. If you
+already have score differences for the two halves, call `sharp_test` on its own.
+
+It is experimental and is not part of the workflow, for these reasons:
+
+- **Models train on less data.** With 5 folds, each model trains on 40% of the rows. The
+  better model at that size may not be the better one with all the data.
+- **It is conservative.** In simulations it never clearly exceeded 5% false positives, but it
+  rarely detects a difference if the correlation between repetitions (`result.rho`) is
+  small. A non-significant result is weak evidence. See the tables in
+  `pydra_ml/sharp_test.py`.
+- **The method is a preprint** that has not been peer reviewed. Results match the reference
+  values that its authors publish with their package,
+  [sharp-cv](https://github.com/TianCZeng/sharp-cv).
 
 ## Debugging
 

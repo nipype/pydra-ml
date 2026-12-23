@@ -338,32 +338,46 @@ def build_pipeline(clf_info, categorical=False):
     return Pipeline(steps)
 
 
-def _stratified_splits(n_splits, test_size, X, Y, groups, random_state):
-    """Random splits with similar class proportions and undivided groups."""
+def _split_units(y, groups):
+    """What random splits draw: rows, or whole groups if rows share groups.
+
+    :return: a list with the rows of each unit, and the label of each unit (None
+        if rows of one group have different labels)
+    """
     import numpy as np
-    from sklearn.model_selection import StratifiedGroupKFold, StratifiedShuffleSplit
+
+    y = np.ravel(y)
+    if groups is None or len(set(groups)) == len(y):
+        return list(np.arange(len(y))[:, None]), y
+    _, first, member = np.unique(groups, return_index=True, return_inverse=True)
+    rows = [np.flatnonzero(member == unit) for unit in range(len(first))]
+    same = np.array_equal(y[first][member], y)
+    return rows, y[first] if same else None
+
+
+def _unit_rows(rows, units):
+    """Sorted rows of the given units."""
+    import numpy as np
+
+    return np.sort(np.concatenate([rows[unit] for unit in units]))
+
+
+def _stratified_splits(n_splits, test_size, Y, groups, random_state):
+    """Random splits with the same proportion of each class in the test units."""
+    from sklearn.model_selection import StratifiedShuffleSplit
     from sklearn.utils.multiclass import type_of_target
 
-    y = np.ravel(Y)
-    if type_of_target(y) not in ("binary", "multiclass"):
+    rows, labels = _split_units(Y, groups)
+    if labels is None:
+        raise ValueError("stratify needs one label per group")
+    if type_of_target(labels) not in ("binary", "multiclass"):
         raise ValueError("stratify needs a target with classes")
-    if groups is None or len(set(groups)) == len(y):
-        splitter = StratifiedShuffleSplit(
-            n_splits=n_splits, test_size=test_size, random_state=random_state
-        )
-        return list(splitter.split(X, y))
-    if not 0 < test_size < 1:
-        raise ValueError("stratify with groups needs test_size as a fraction")
-    # Each split is one fold of a newly shuffled k-fold division.
-    k = max(2, round(1 / test_size))
-    seeds = np.random.RandomState(random_state).randint(2**31 - 1, size=n_splits)
+    splitter = StratifiedShuffleSplit(
+        n_splits=n_splits, test_size=test_size, random_state=random_state
+    )
     return [
-        next(
-            StratifiedGroupKFold(k, shuffle=True, random_state=int(seed)).split(
-                X, y, groups
-            )
-        )
-        for seed in seeds
+        (_unit_rows(rows, train), _unit_rows(rows, test))
+        for train, test in splitter.split(labels, labels)
     ]
 
 
@@ -378,8 +392,9 @@ def gen_splits(n_splits, test_size, X, Y, groups=None, random_state=0, stratify=
     :param Y: Sample target data
     :param groups: Grouping of sample data for shufflesplit
     :param random_state: randomization for shuffling (default 0)
-    :param stratify: whether to keep class proportions similar across splits.
-        With groups, the test fraction is then 1/k for the nearest whole k.
+    :param stratify: whether to keep class proportions the same across splits. If
+        rows share groups, groups are drawn in proportion to their class. "auto"
+        does so where possible and otherwise splits at random.
     :return: splits, indices to splits, and the realized mean test/train
         sample-count ratio across those splits (used by report.py's
         between-model significance test; computed from the actual split
@@ -389,11 +404,19 @@ def gen_splits(n_splits, test_size, X, Y, groups=None, random_state=0, stratify=
     """
     from sklearn.model_selection import GroupShuffleSplit
 
+    train_test_splits = None
     if stratify:
-        train_test_splits = _stratified_splits(
-            n_splits, test_size, X, Y, groups, random_state
-        )
-    else:
+        try:
+            train_test_splits = _stratified_splits(
+                n_splits, test_size, Y, groups, random_state
+            )
+        except ValueError as e:
+            if stratify != "auto":
+                raise
+            import warnings
+
+            warnings.warn(f"The splits are not stratified: {e}")
+    if train_test_splits is None:
         gss = GroupShuffleSplit(
             n_splits=n_splits, test_size=test_size, random_state=random_state
         )
@@ -614,16 +637,18 @@ def _shuffle_labels(y, groups, seed):
     import numpy as np
 
     rng = np.random.RandomState(seed)
-    if groups is None or len(set(groups)) == len(y):
+    rows, labels = _split_units(y, groups)
+    if labels is None:
+        if seed == 0:  # once for the whole test
+            warnings.warn(
+                "Labels differ within groups, so the permutation test shuffles rows. "
+                "Its p-values are too small if labels are more alike within groups."
+            )
         return rng.permutation(y)
-    _, first, member = np.unique(groups, return_index=True, return_inverse=True)
-    if np.array_equal(y[first][member], y):
-        return rng.permutation(y[first])[member]
-    warnings.warn(
-        "Labels differ within groups, so the permutation test shuffles rows. Its "
-        "p-values are too small if labels are more alike within groups."
-    )
-    return rng.permutation(y)
+    shuffled = np.empty_like(y)
+    for unit, label in zip(rows, rng.permutation(labels)):
+        shuffled[unit] = label
+    return shuffled
 
 
 def permuted_mean_score(
@@ -640,18 +665,23 @@ def permuted_mean_score(
     :param fit_options: keyword arguments of `train_test_kernel`
     :return: mean score over splits for each metric
     """
+    import warnings
+
     import numpy as np
 
     y = _shuffle_labels(np.ravel(y), groups, permutation)
-    # stratified splits depend on the labels, so they are drawn again
-    splits, split_indices, _ = gen_splits(X=X, Y=y, groups=groups, **split_options)
-    scores = []
-    for split_index in split_indices:
-        output, model = train_test_kernel(
-            X, y, splits, split_index, clf_info, False, groups=groups, **fit_options
-        )
-        classes = getattr(model[0], "classes_", None)
-        scores.append(calc_metric(output, metrics, classes)[0])
+    with warnings.catch_warnings():
+        # the data model has already given the same warnings
+        warnings.simplefilter("ignore")
+        # stratified splits depend on the labels, so they are drawn again
+        splits, split_indices, _ = gen_splits(X=X, Y=y, groups=groups, **split_options)
+        scores = []
+        for split_index in split_indices:
+            output, model = train_test_kernel(
+                X, y, splits, split_index, clf_info, False, groups=groups, **fit_options
+            )
+            classes = getattr(model[0], "classes_", None)
+            scores.append(calc_metric(output, metrics, classes)[0])
     return [mean_of_defined(column) for column in zip(*scores)]
 
 

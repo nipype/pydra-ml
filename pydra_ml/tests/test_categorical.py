@@ -39,6 +39,7 @@ def base_spec(**changes):
         "target_vars": ["outcome"],
         "group_var": "subject",
         "n_splits": 2,
+        "n_permutations": 0,
         "test_size": 0.2,
         "clf_info": [LOGISTIC],
         "permute": [False],

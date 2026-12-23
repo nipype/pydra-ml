@@ -17,11 +17,14 @@ pydra is pinned to a commit in `[tool.uv.sources]` (the engine senselab vendors 
 ```bash
 uv run pytest pydra_ml -s
 uv run pytest pydra_ml/tests/test_classifier.py -s
+uv run pytest pydra_ml/tests/test_sharp.py -s
 # Single test
 uv run pytest pydra_ml/tests/test_classifier.py::test_classifier -s
 uv run pytest pydra_ml/tests/test_classifier.py::test_regressor -s
 ```
 The `-s` flag is required because pytest's default stdout capture can interfere with matplotlib/seaborn output.
+`test_sharp.py` runs Monte Carlo calibration checks and is slower (tens of seconds) than
+`test_classifier.py`.
 
 ### Linting and formatting
 ```bash
@@ -40,13 +43,19 @@ pydraml -s specification.json -p dask "address=tcp://host:8786"
 
 ### Module responsibilities
 
-- **`tasks.py`** — Pure Python functions wrapped as Pydra tasks: `read_file`, `gen_splits`, `train_test_kernel`, `calc_metric`, `get_feature_importance`, `get_permutation_importance`, `get_shap`, `create_model`. `build_pipeline` turns a `clf_info` entry into a pipeline and is the only place that does so.
+- **`tasks.py`** — Pure Python functions wrapped as Pydra tasks: `read_file`, `gen_splits`, `train_test_kernel`, `calc_metric`, `get_feature_importance`, `get_permutation_importance`, `get_shap`, `create_model`. `build_pipeline` turns a `clf_info` entry into a pipeline and is the only place that does so. `_split_units` decides what random splits draw: rows, or whole groups.
 
 - **`classifier.py`** — Builds and runs the Pydra workflow DAG (`gen_workflow`, `run_workflow`). The workflow splits on `clf_info` (one per classifier) and `permute` (true/false for null models), runs tasks in parallel, then combines results.
 
-- **`report.py`** — Post-processing: generates violin plots, pairwise statistical comparison heatmaps (corrected resampled t-test between models, empirical p-value against the null model), performance tables (median + 95% CI), and SHAP summary plots/CSVs. Classification uses TP/TN/FP/FN quadrant analysis; regression uses quartile analysis.
+- **`report.py`** — Post-processing: generates violin plots, pairwise statistical comparison heatmaps (corrected resampled t-test between models, permutation test against chance), performance tables (median + 95% CI), and SHAP summary plots/CSVs. Classification uses TP/TN/FP/FN quadrant analysis; regression uses quartile analysis.
 
 - **`cli.py`** — Click-based CLI. Parses the JSON spec file, validates it, then calls `gen_workflow` / `run_workflow`.
+
+- **`sharp_test.py`** — Standalone, **experimental** SHARP score test for two models. Not part of
+  the pydra workflow; call `sharp_compare`, or `split_half_repeated_cv` and `sharp_test`. Fits and
+  scores through `train_test_kernel` and `calc_metric`. Checked against the reference values of the
+  authors' `sharp-cv` package. If you change the estimator, rerun the simulations and update the
+  calibration table in the module docstring.
 
 ### Data flow
 
@@ -104,8 +113,11 @@ by exact inverse class frequency, a continuous regression target is binned into
 `target_n_bins` bins first (see `tasks._target_sample_weights`). This is the
 imbalanced-learn-independent, regression-friendly alternative to resampling.
 
-`revised_statistics` (optional, default `false`) turns on corrections that change published
-numbers (see the README). `stratify`, `n_permutations`, and `tuning_scoring` are also opt-in. Keep any new correction that changes default results behind it.
+Defaults that affect every result: `revised_statistics` is true, `stratify` is `"auto"`, and the
+comparison with chance uses 1000 permutations (`n_permutations`). `classifier._resolve_defaults`
+turns these into concrete settings. `"revised_statistics": false, "stratify": false,
+"n_permutations": 0` gives the older results, so keep that combination working. Set a small
+`n_permutations` in tests.
 
 ### Code style
 

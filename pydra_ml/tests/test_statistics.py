@@ -19,11 +19,13 @@ from ..report import (
     permutation_test_pvalue,
 )
 from ..tasks import (
+    _shuffle_labels,
     calc_metric,
     create_model,
     gen_splits,
     get_permutation_importance,
     get_shap,
+    permuted_mean_score,
     train_test_kernel,
 )
 
@@ -68,7 +70,8 @@ def test_undefined_score_does_not_make_a_model_significant():
     assert pvalues[0, 0] > 0.1
     assert np.isnan(permutation_test_pvalue(np.nan, null))
     # undefined null scores do not count as null scores below the mean
-    assert permutation_test_pvalue(0.5, [0.6, np.nan, np.nan]) == 1.0
+    assert permutation_test_pvalue(0.5, [0.6, 0.6, np.nan]) == 1.0
+    assert np.isnan(permutation_test_pvalue(0.5, [0.6, np.nan, np.nan]))
 
 
 def test_undefined_score_leaves_other_models_alone(tmp_path):
@@ -83,6 +86,7 @@ def test_undefined_score_leaves_other_models_alone(tmp_path):
     assert pd.read_csv(path)["B"].notna().sum() == 21  # 20 splits and the median
     (path,) = glob.glob(f"{tmp_path}/*/*corrected-ci*.csv")
     saved = pd.read_csv(path, index_col=0)
+    assert list(saved.splits_used) == [10, 20]
     assert saved.loc["B", "mean"] == pytest.approx(good.mean(), abs=1e-4)
 
 
@@ -263,6 +267,177 @@ def test_shap_quadrants_accept_other_labels(tmp_path):
     assert first == {"tp": [0], "fn": [1], "tn": [2], "fp": [3]}
 
 
+def test_mostly_undefined_scores_give_no_result():
+    rng = np.random.RandomState(5)
+    mostly = np.where(np.arange(20) < 11, np.nan, rng.normal(0.8, 0.01, 20))
+    df = scores_frame(
+        {"A": mostly, "B": rng.normal(0.6, 0.01, 20)},
+        {"A": rng.normal(0.5, 0.01, 20), "B": rng.normal(0.5, 0.01, 20)},
+    )
+    for revised in (False, True):
+        _, pvalues, _ = compute_pairwise_stats(df, RATIO, revised_statistics=revised)
+        assert np.isnan(pvalues[0]).all()
+        assert pvalues[1, 1] < 0.05
+    assert np.isnan(corrected_interval(mostly, RATIO)).all()
+
+
+def test_stratified_splits():
+    rng = np.random.RandomState(0)
+    y = (np.arange(100) < 10).astype(int)
+    X = np.zeros((100, 1))
+    plain, _, _ = gen_splits(50, 0.2, X, y, list(range(100)))
+    assert any(y[test].sum() == 0 for _, test in plain)
+    splits, _, ratio = gen_splits(50, 0.2, X, y, list(range(100)), stratify=True)
+    assert {y[test].sum() for _, test in splits} == {2}
+    assert ratio == pytest.approx(0.25)
+
+    groups = np.repeat(np.arange(50), 2)
+    order = rng.permutation(100)
+    y, groups = y[order], groups[order]
+    splits, _, _ = gen_splits(20, 0.2, X, y, groups, stratify=True)
+    for train, test in splits:
+        assert not set(groups[train]) & set(groups[test])
+        assert len(train) + len(test) == 100
+        assert y[test].sum() == 2
+    assert len({tuple(test) for _, test in splits}) > 10
+    with pytest.raises(ValueError, match="target with classes"):
+        gen_splits(2, 0.2, X, rng.normal(size=100), groups, stratify=True)
+
+
+@pytest.mark.parametrize("n_classes", [2, 3])
+def test_probability_metrics(n_classes):
+    from sklearn import metrics
+
+    names = [
+        "roc_auc_score",
+        "average_precision_score",
+        "log_loss",
+        "brier_score_loss",
+        "top_k_accuracy_score",
+    ]
+    rng = np.random.RandomState(0)
+    y = np.arange(120) % n_classes
+    X = rng.normal(size=(120, 3)) + y[:, None]
+    splits, _, _ = gen_splits(1, 0.3, X, y, list(range(120)), stratify=True)
+    clf = ("sklearn.naive_bayes", "GaussianNB", {})
+    output, model = train_test_kernel(X, y[:, None], splits, 0, clf, False)
+    classes = model[0].classes_
+    scores, _ = calc_metric(output, names, classes)
+    truth, _, proba = output
+    if n_classes == 2:
+        assert scores == calc_metric(output, names)[0]
+    else:
+        each = [metrics.roc_auc_score(truth == c, proba[:, c]) for c in classes]
+        assert scores[0] == pytest.approx(np.mean(each))
+        each = [
+            metrics.average_precision_score(truth == c, proba[:, c]) for c in classes
+        ]
+        assert scores[1] == pytest.approx(np.mean(each))
+        assert scores[2] == pytest.approx(metrics.log_loss(truth, proba))
+    # a class missing from the test rows
+    keep = truth > 0
+    part = tuple(values[keep] for values in output)
+    scores, _ = calc_metric(part, names, classes)
+    assert np.isnan(scores[:2]).all() and np.isfinite(scores[2:]).all()
+
+
+def test_shuffled_labels_follow_groups():
+    groups = np.repeat(np.arange(20), 3)
+    y = (np.arange(20) % 2)[groups]
+    shuffled = _shuffle_labels(y, groups, 0)
+    assert not np.array_equal(shuffled, y)
+    assert all(len(set(shuffled[groups == g])) == 1 for g in range(20))
+    mixed = np.arange(60) % 2
+    with pytest.warns(UserWarning, match="Labels differ within groups"):
+        assert _shuffle_labels(mixed, groups, 0).sum() == 30
+
+
+def test_permutation_test_on_complete_runs():
+    clf = ("sklearn.naive_bayes", "GaussianNB", {})
+    options = dict(n_splits=5, test_size=0.25)
+    X, y = table(effect=1.2)
+    groups = list(range(len(y)))
+
+    def runs(count):
+        return [
+            permuted_mean_score(X, y, groups, i, ["roc_auc_score"], clf, options, {})[0]
+            for i in range(count)
+        ]
+
+    null = runs(39)
+    assert null[:2] == runs(2)
+    assert np.mean(null) == pytest.approx(0.5, abs=0.05)
+    splits, indices, ratio = gen_splits(X=X, Y=y, groups=groups, **options)
+    data = [
+        calc_metric(
+            train_test_kernel(X, y, splits, i, clf, False)[0], ["roc_auc_score"]
+        )
+        for i in indices
+    ]
+    df = scores_frame({"A": [scores[0] for scores, _ in data]})
+    _, pvalues, adjusted = compute_pairwise_stats(df, ratio, permuted_means={"A": null})
+    assert pvalues[0, 0] == adjusted[0, 0] == 1 / 40
+
+
+def test_shap_summary_weighting(tmp_path):
+    y_true, y_pred = np.array([1, 1, 0, 0]), np.array([1, 0, 0, 1])
+    shaps = np.arange(8.0).reshape(4, 2)
+    output = SimpleNamespace(
+        feature_names=["a", "b"], output=[(y_true, y_pred, None)] * 2, shaps=[shaps] * 2
+    )
+    params = {"ml_wf.clf_info": FOREST, "ml_wf.permute": False}
+    for weighted, factor in ((True, 0.5), (False, 1.0)):
+        out = tmp_path / str(weighted)
+        out.mkdir()
+        gen_report_shap_class(
+            [(params, SimpleNamespace(output=output))], f"{out}/", 1.0, weighted
+        )
+        (path,) = glob.glob(f"{out}/shap-*/summary_values*all_predictions.csv")
+        saved = pd.read_csv(path, index_col=0)["split_0"]
+        assert saved["b"] == pytest.approx(factor * shaps[:, 1].mean())
+
+
+def test_tuning_scoring():
+    X, y = table()
+    split = [(np.arange(60), np.arange(60, 80))]
+    grid = [["sklearn.neighbors", "KNeighborsClassifier", {}, {"n_neighbors": [1, 5]}]]
+    args = (X, y, split, 0, grid, False)
+    with pytest.raises(ValueError, match="not_a_metric"):
+        train_test_kernel(*args, revised_statistics=True, tuning_scoring="not_a_metric")
+    train_test_kernel(*args, revised_statistics=True, tuning_scoring="roc_auc")
+    with pytest.raises(ValueError, match="revised_statistics"):
+        gen_workflow({"tuning_scoring": "roc_auc"})
+
+
+def test_importance_caches_follow_the_target(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    X, _ = table()
+    data = pd.DataFrame(X, columns=list("abcd"))
+    data["y1"], data["y2"] = (X[:, 1] > 0).astype(int), (X[:, 2] > 0).astype(int)
+    data.to_csv("table.csv", index=False)
+    for target, feature in (("y1", 1), ("y2", 2)):
+        inputs = {
+            "filename": "table.csv",
+            "x_indices": list("abcd"),
+            "target_vars": [target],
+            "n_splits": 1,
+            "test_size": 0.25,
+            "clf_info": [FOREST],
+            "permute": [False],
+            "gen_feature_importance": True,
+            "gen_permutation_importance": True,
+            "gen_shap": True,
+            "nsamples": 14,
+            "l1_reg": False,
+            "metrics": ["accuracy_score"],
+        }
+        spec = gen_workflow(inputs, cache_dir=tmp_path / "cache")
+        found = run_workflow(spec, "debug", {}).outputs
+        assert np.argmax(found.feature_importance[0][0]) == feature
+        assert np.argmax(found.permutation_importance[0][0]) == feature
+        assert np.abs(found.shaps[0][0]).mean(axis=0).argmax() == feature
+
+
 def test_revised_workflow(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     X, y = table()
@@ -282,10 +457,14 @@ def test_revised_workflow(tmp_path, monkeypatch):
         "gen_shap": False,
         "metrics": ["roc_auc_score"],
         "revised_statistics": True,
+        "tuning_scoring": "roc_auc",
+        "stratify": True,
+        "n_permutations": 3,
     }
     run_workflow(gen_workflow(inputs, cache_dir=tmp_path / "cache"), "debug", {})
     (path,) = glob.glob("out-*/stats-roc_auc_score-*.pkl")
     with open(path, "rb") as fp:
         saved = pickle.load(fp)
-    assert np.allclose(np.diag(saved["pvalues"]), saved["null_model_test"].pvalue)
+    assert {len(means) for means in saved["permuted_means"].values()} == {3}
+    assert set(np.diag(saved["pvalues"])) <= {0.25, 0.5, 0.75, 1.0}
     assert glob.glob("out-*/performance_table-*/*corrected-ci*.csv")

@@ -18,6 +18,7 @@ from .tasks import (
     get_feature_importance,
     get_permutation_importance,
     get_shap,
+    permuted_mean_score,
     read_file,
     train_test_kernel,
     unwrap,
@@ -58,8 +59,11 @@ def GenSplits(
     X: ty.Any,
     Y: ty.Any,
     groups: ty.Any = None,
+    stratify: bool = False,
 ) -> tuple[ty.Any, ty.Any, ty.Any]:
-    return gen_splits(n_splits, test_size, unwrap(X), unwrap(Y), unwrap(groups))
+    return gen_splits(
+        n_splits, test_size, unwrap(X), unwrap(Y), unwrap(groups), stratify=stratify
+    )
 
 
 @python.define(outputs={"output": ty.Any, "model": ty.Any})
@@ -74,6 +78,7 @@ def TrainTestKernel(
     target_n_bins: int = 10,
     groups: ty.Any = None,
     revised_statistics: bool = False,
+    tuning_scoring: ty.Any = None,
 ) -> tuple[ty.Any, ty.Any]:
     return train_test_kernel(
         unwrap(X),
@@ -86,12 +91,36 @@ def TrainTestKernel(
         target_n_bins,
         unwrap(groups),
         revised_statistics,
+        tuning_scoring,
     )
 
 
 @python.define(outputs={"score": ty.Any, "output": ty.Any})
-def CalcMetric(output: ty.Any, metrics: ty.Any) -> tuple[ty.Any, ty.Any]:
-    return calc_metric(output, metrics)
+def CalcMetric(output: ty.Any, metrics: ty.Any, model: ty.Any) -> tuple[ty.Any, ty.Any]:
+    return calc_metric(output, metrics, getattr(model[0], "classes_", None))
+
+
+@python.define(outputs={"mean_score": ty.Any})
+def PermutedMeanScore(
+    X: ty.Any,
+    y: ty.Any,
+    groups: ty.Any,
+    permutation: int,
+    metrics: ty.Any,
+    clf_info: ty.Any,
+    split_options: ty.Any,
+    fit_options: ty.Any,
+) -> ty.Any:
+    return permuted_mean_score(
+        unwrap(X),
+        unwrap(y),
+        unwrap(groups),
+        permutation,
+        metrics,
+        clf_info,
+        split_options,
+        fit_options,
+    )
 
 
 @python.define(outputs={"feature_importance": ty.Any})
@@ -148,6 +177,7 @@ def CreateModel(
     target_n_bins: int = 10,
     groups: ty.Any = None,
     revised_statistics: bool = False,
+    tuning_scoring: ty.Any = None,
 ) -> tuple[ty.Any, ty.Any]:
     return create_model(
         unwrap(X),
@@ -158,6 +188,7 @@ def CreateModel(
         target_n_bins,
         unwrap(groups),
         revised_statistics,
+        tuning_scoring,
     )
 
 
@@ -174,6 +205,7 @@ def CreateModel(
         "feature_names": ty.Any,
         "model": ty.Any,
         "test_train_ratio": ty.Any,
+        "permuted_mean_scores": ty.Any,
     }
 )
 def MLWorkflow(
@@ -199,7 +231,10 @@ def MLWorkflow(
     categorical_vars: ty.Any = None,
     file_digest: ty.Any = None,
     revised_statistics: bool = False,
-) -> tuple[ty.Any, ty.Any, ty.Any, ty.Any, ty.Any, ty.Any, ty.Any, ty.Any]:
+    tuning_scoring: ty.Any = None,
+    stratify: bool = False,
+    n_permutations: int = 0,
+) -> tuple[ty.Any, ty.Any, ty.Any, ty.Any, ty.Any, ty.Any, ty.Any, ty.Any, ty.Any]:
     readcsv = workflow.add(
         ReadFile(
             filename=filename,
@@ -218,6 +253,7 @@ def MLWorkflow(
             X=readcsv.X,
             Y=readcsv.Y,
             groups=readcsv.groups,
+            stratify=stratify,
         ),
         name="gensplit",
     )
@@ -234,6 +270,7 @@ def MLWorkflow(
             target_n_bins=target_n_bins,
             groups=readcsv.groups,
             revised_statistics=revised_statistics,
+            tuning_scoring=tuning_scoring,
         ).split("split_index", split_index=gensplit.split_indices),
         name="fit_clf",
     )
@@ -242,6 +279,7 @@ def MLWorkflow(
         CalcMetric(
             output=fit_clf.output,
             metrics=metrics,
+            model=fit_clf.model,
         ).combine("fit_clf.split_index"),
         name="metric",
     )
@@ -286,9 +324,33 @@ def MLWorkflow(
             target_n_bins=target_n_bins,
             groups=readcsv.groups,
             revised_statistics=revised_statistics,
+            tuning_scoring=tuning_scoring,
         ),
         name="create_model",
     )
+    permuted_mean_scores = []
+    if n_permutations and not permute:
+        permuted_mean_scores = workflow.add(
+            PermutedMeanScore(
+                X=readcsv.X,
+                y=readcsv.Y,
+                groups=readcsv.groups,
+                metrics=metrics,
+                clf_info=clf_info,
+                split_options=dict(
+                    n_splits=n_splits, test_size=test_size, stratify=stratify
+                ),
+                fit_options=dict(
+                    balance_target=balance_target,
+                    target_n_bins=target_n_bins,
+                    revised_statistics=revised_statistics,
+                    tuning_scoring=tuning_scoring,
+                ),
+            )
+            .split("permutation", permutation=list(range(n_permutations)))
+            .combine("permutation"),
+            name="permuted_mean_score",
+        ).mean_score
     return (
         metric.output,
         metric.score,
@@ -298,6 +360,7 @@ def MLWorkflow(
         readcsv.feature_names,
         cm.model,
         gensplit.test_train_ratio,
+        permuted_mean_scores,
     )
 
 
@@ -327,6 +390,9 @@ SPEC_DEFAULTS = {
     # Corrections that change the numbers an existing spec produces. See
     # "Revised statistics" in the README.
     "revised_statistics": False,
+    "tuning_scoring": None,
+    "stratify": False,
+    "n_permutations": 0,
 }
 
 
@@ -336,6 +402,8 @@ def gen_workflow(inputs, cache_dir=None, cache_locations=None):
     Returns a WorkflowSpec that can be passed to run_workflow.
     """
     inputs = {**SPEC_DEFAULTS, **inputs}
+    if inputs["tuning_scoring"] and not inputs["revised_statistics"]:
+        raise ValueError('tuning_scoring needs "revised_statistics": true')
     clf_infos = inputs["clf_info"]
     permutes = inputs["permute"]
     # tasks run in their own folders, so a relative name would not be found
@@ -366,6 +434,9 @@ def gen_workflow(inputs, cache_dir=None, cache_locations=None):
         categorical_vars=inputs["categorical_vars"],
         file_digest=file_digest,
         revised_statistics=inputs["revised_statistics"],
+        tuning_scoring=inputs["tuning_scoring"],
+        stratify=inputs["stratify"],
+        n_permutations=inputs["n_permutations"],
     ).split(["clf_info", "permute"], clf_info=clf_infos, permute=permutes)
     return WorkflowSpec(wf=wf, cache_dir=cache_dir, inputs=inputs)
 
@@ -391,6 +462,7 @@ def _format_results(result, clf_infos, permutes):
         r.output.permutation_importance = result.outputs.permutation_importance[i]
         r.output.shaps = result.outputs.shaps[i]
         r.output.feature_names = result.outputs.feature_names[i]
+        r.output.permuted_mean_scores = result.outputs.permuted_mean_scores[i]
         r.output.model = result.outputs.model[i]
         formatted.append((params, r))
     return formatted

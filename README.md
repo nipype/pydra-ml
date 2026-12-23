@@ -10,17 +10,17 @@ easily. This application leverages Pydra's powerful splitters and combiners to
 scale across a set of classifiers and metrics. It will also use Pydra's caching
 to:
 
-1. Efficiently train models using nested bootstrapping (with k-fold cross-validation performed in inner loop for hyperparameter tuning)
+1. Efficiently train models on repeated random train-test splits (with k-fold cross-validation performed in inner loop for hyperparameter tuning)
 
 2. **Compare *some* scikit-learn pipelines** in addition to base
   classifiers (i.e., showing the distribution of performance of different models side-by-side).
 
   ![alt text](https://github.com/danielmlow/pydra-ml/blob/master/examples/test-roc_auc_score-example.png?raw=true)
-  The distribution of performance from models trained on true labels (blue) and trained on permuted labels (orange) over 50 bootstrapping splits.
+  The distribution of performance from models trained on true labels (blue) and trained on permuted labels (orange) over 50 train-test splits.
 
 
   ![alt text](https://github.com/danielmlow/pydra-ml/blob/master/examples/test_performance_with_null_roc_auc_score.png?raw=true)
-  Median performance across 50 bootstrapping splits (95% interval across splits; median performance of null model)
+  Median performance across 50 train-test splits (95% interval across splits; median performance of null model)
 
 
 3. Save models and **not redo model training and evaluation** when new metrics are added, or when
@@ -33,7 +33,7 @@ number of iterations (`n_splits`) is increased. Just change spec file and it wil
 
     ![alt text](https://github.com/danielmlow/pydra-ml/blob/master/examples/shap_example.png?raw=true)
 
-    Each bootstrapping split of the data may create its own model (e.g., different weights or best hyperparameters). For each split, we take the average of the absolute SHAP values across all test predictions. We then compute the average SHAP values across all splits.
+    Each train-test split of the data may create its own model (e.g., different weights or best hyperparameters). For each split, we take the average of the absolute SHAP values across all test predictions. We then compute the average SHAP values across all splits.
 
 
 
@@ -177,7 +177,7 @@ See `examples/classification_mixed_spec.json`.
 
 ## Revised statistics
 
-`"revised_statistics": true` changes five calculations:
+`"revised_statistics": true` changes six calculations:
 
 | Calculation | Default | Revised |
 | --- | --- | --- |
@@ -185,10 +185,37 @@ See `examples/classification_mixed_spec.json`.
 | Holm correction between models | Each pair is counted twice. | Each pair is counted once. |
 | 95% interval across splits | The median is added to the scores before the percentiles are taken. | Percentiles of the scores alone. |
 | ROC AUC and average precision without `predict_proba` | Computed from predicted labels. | Computed from `decision_function`. |
-| Grid search in one step of a list | Tunes that step on rows that earlier steps already changed. | Tunes the whole pipeline and keeps the rows of a group in the same fold. Uses balanced accuracy if a step resamples. |
+| Grid search in one step of a list | Tunes that step on rows that earlier steps already changed. | Tunes the whole pipeline and keeps the rows of a group in the same fold. Scores with `tuning_scoring`, or else with balanced accuracy if a step resamples. |
+| SHAP summaries | Multiplied by the accuracy of each split, or by its explained variance for regression. | Not multiplied. |
 
 The revised comparison with the null model is also saved in the statistics pickle of every
 run, under `null_model_test`.
+
+### Permutation test
+
+With `"n_permutations": 1000`, the labels are shuffled 1000 times. Each time, every model is
+fit and scored on all splits, and the mean score is kept. The p-value is the share of these
+means that reach the mean score of the data model, counting the data model itself (Ojala &
+Garriga, 2010). It replaces the comparison with chance on the diagonal of the statistics
+figure, with a Holm correction across models.
+
+- The smallest possible p-value is `1 / (n_permutations + 1)`.
+- Each model needs `n_permutations * n_splits` extra fits.
+- If every group has a single label, labels are shuffled between groups. Otherwise rows are
+  shuffled, with a warning, because p-values are then too small if labels are more alike
+  within groups (15% false positives at the 0.05 level in one simulation).
+
+### Undefined scores
+
+ROC AUC and average precision are undefined when the test rows lack a class. These splits are
+left out and counted in a warning and in the `splits_used` column of the corrected interval
+table. If fewer than half of the splits are defined, tests and intervals are NaN. `stratify`
+makes undefined scores less likely.
+
+With more than two classes, both metrics are the unweighted mean over classes, each against
+all others.
+
+### Seeds
 
 Steps with a `random_state` that the spec leaves unset are seeded with the split number, and
 the final model with 0, so that repeated runs agree.
@@ -233,6 +260,13 @@ for example with SMOTE:
 - *revised_statistics* (optional, default `false`): Boolean indicating whether to use the
   corrections described in **Revised statistics** below. They change scores, intervals,
   and p-values, so they are off unless requested.
+- *tuning_scoring* (optional): scikit-learn scoring name for grid searches, such as
+  `"roc_auc"`. Needs `revised_statistics`.
+- *stratify* (optional, default `false`): Boolean indicating whether to keep class
+  proportions similar across splits. Groups stay together. With `group_var`, the test
+  fraction becomes 1/k for the nearest whole number k.
+- *n_permutations* (optional, default `0`): Number of complete runs with shuffled labels for
+  the comparison with chance. See **Permutation test** below.
 
 Alternatively, most scikit-learn classifiers accept a `class_weight` parameter
 (e.g., `{"class_weight": "balanced"}`) as a resampling-free way to handle
@@ -334,7 +368,7 @@ assigned to variable `results`, the models are accessed through `results[0]` to 
 
           `['mean radius', 'mean texture', 'mean perimeter', 'mean area', ... ]`
 
-          And the following attributes organized in *n_splits* lists for *n_splits* bootstrapping samples:
+          And the following attributes organized in *n_splits* lists for *n_splits* train-test splits:
         - `output`: *n_splits* lists, each one with two lists for true and predicted labels.
         - `score`: *n_splits* lists each one containing M different metric scores.
 
@@ -386,15 +420,16 @@ assigned to variable `results`, the models are accessed through `results[0]` to 
 - One figure per metric with performance distribution across splits (with or
 without null distribution trained on permuted labels)
 - `performance_table-{timestamp}` folder:
-  - `test-performance-table_{metric}_all-splits_{timestamp).csv` with the test performance of each the model/s trained on each bootstrapping split and median score
-  - `test-performance-table_{metric}_with-95interval_{timestamp}.csv` with the median score and 95% interval across splits (not a true confidence interval, since splits are overlapping bootstrap resamples rather than independent draws) and median score of null model if available: `median score [95% interval; median null score]`
+  - `test-performance-table_{metric}_all-splits_{timestamp).csv` with the test performance of each the model/s trained on each train-test split and median score
+  - `test-performance-table_{metric}_with-95interval_{timestamp}.csv` with the median score and 95% interval across splits (not a true confidence interval, because the splits overlap) and median score of null model if available: `median score [95% interval; median null score]`
   - `test-performance-table_{metric}_corrected-ci_{timestamp}.csv` with the mean score and a 95% confidence interval that allows for the overlap between splits (Nadeau & Bengio, 2003). It describes the modeling procedure, not the final model.
 - `stats-{metric}-{timestamp}.png`: one figure for each metric with the word `score` in its
   name. Annotations are p-values; color marks results below 0.05.
   - Off the diagonal, two models are compared with a two-sided corrected resampled t-test
     (Nadeau & Bengio, 2003) on their per-split score differences. A Holm correction covers
     all pairs. The test allows for the overlap between splits but is slightly liberal: in
-    simulations with two equal models it rejected in 6% to 7% of runs at the 0.05 level.
+    simulations with two equal models at the 0.05 level, it rejected in about 7% to 8% of runs
+    with 100 rows and 6% with 200.
   - On the diagonal, each model is compared with its null model using an empirical p-value
     (Definition 1 in Ojala & Garriga, 2010). It cannot go below `1 / (n_splits + 1)` and is
     very conservative, so a large value is not evidence that a model performs at chance.
@@ -402,19 +437,19 @@ without null distribution trained on permuted labels)
   - The numeric values are stored in a pickle with the same name.
 - `shap-{timestamp}` dir
     - SHAP values are computed for each prediction in each split's test set
-    (e.g., 30 bootstrapping splits with 100 prediction will create (30,100) array).
+    (e.g., 30 train-test splits with 100 prediction will create (30,100) array).
      The mean is taken across predictions for each split (e.g., resulting in a
-     (64,30) array for 64 features and 30 bootstrapping samples).
+     (64,30) array for 64 features and 30 train-test splits).
     - For binary classification, a more accurate display of feature importance
     obtained by splitting predictions into TP, TN, FP, and FN, which in turn can
     allow for error auditing (i.e., what a model pays attention to when making
     incorrect/false predictions)
         - `quadrant_indexes.pkl`: The TP, TN, FP, FN indexes are saved in  as a
         `dict` with one `key` per model (permuted models without SHAP values will
-        be skipped automatically), and each key `values` being a bootstrapping split.
+        be skipped automatically), and each key `values` being a train-test split.
         - `summary_values_shap_{model_name}_{prediction_type}.csv` contains all
         SHAP values and summary statistics ranked by the mean SHAP value across
-        bootstrapping splits. A sample_n column can be empty or NaN if this split
+        train-test splits. A sample_n column can be empty or NaN if this split
         did not have the type of prediction in the filename (e.g., you may not
         have FNs or FPs in a given split with high performance).
         - `summary_shap_{model_name}_{plot_top_n_shap}.png` contains SHAP value

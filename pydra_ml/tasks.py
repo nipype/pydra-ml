@@ -254,6 +254,7 @@ def _fit_pipeline(
     target_n_bins=10,
     groups=None,
     revised_statistics=False,
+    tuning_scoring=None,
 ):
     """Build, seed, and fit the pipeline for a ``clf_info`` entry."""
     pipe = build_pipeline(clf_info, categorical=hasattr(X, "iloc"))
@@ -276,14 +277,14 @@ def _fit_pipeline(
         groups = range(len(y)) if groups is None else groups
         splitter = StratifiedGroupKFold if is_classifier(pipe) else GroupKFold
         folds = splitter(min(5, len(set(groups))))
-        # Plain accuracy on the untouched validation rows would reward ignoring
-        # the rare class that the sampler was added for.
+        # With a sampler, plain accuracy on the untouched validation rows would
+        # reward ignoring the rare class that the sampler was added for.
         resamples = any(hasattr(step, "fit_resample") for _, step in pipe.steps)
         search = GridSearchCV(
             pipe,
             grid,
             cv=list(folds.split(X, y, groups)),
-            scoring="balanced_accuracy" if resamples else None,
+            scoring=tuning_scoring or ("balanced_accuracy" if resamples else None),
         )
         _fit_with_optional_target_weights(search, X, y, balance_target, target_n_bins)
         pipe = search.best_estimator_
@@ -337,7 +338,36 @@ def build_pipeline(clf_info, categorical=False):
     return Pipeline(steps)
 
 
-def gen_splits(n_splits, test_size, X, Y, groups=None, random_state=0):
+def _stratified_splits(n_splits, test_size, X, Y, groups, random_state):
+    """Random splits with similar class proportions and undivided groups."""
+    import numpy as np
+    from sklearn.model_selection import StratifiedGroupKFold, StratifiedShuffleSplit
+    from sklearn.utils.multiclass import type_of_target
+
+    y = np.ravel(Y)
+    if type_of_target(y) not in ("binary", "multiclass"):
+        raise ValueError("stratify needs a target with classes")
+    if groups is None or len(set(groups)) == len(y):
+        splitter = StratifiedShuffleSplit(
+            n_splits=n_splits, test_size=test_size, random_state=random_state
+        )
+        return list(splitter.split(X, y))
+    if not 0 < test_size < 1:
+        raise ValueError("stratify with groups needs test_size as a fraction")
+    # Each split is one fold of a newly shuffled k-fold division.
+    k = max(2, round(1 / test_size))
+    seeds = np.random.RandomState(random_state).randint(2**31 - 1, size=n_splits)
+    return [
+        next(
+            StratifiedGroupKFold(k, shuffle=True, random_state=int(seed)).split(
+                X, y, groups
+            )
+        )
+        for seed in seeds
+    ]
+
+
+def gen_splits(n_splits, test_size, X, Y, groups=None, random_state=0, stratify=False):
     """Generate train-test splits for the data.
 
     Uses GroupShuffleSplit from scikit-learn
@@ -348,6 +378,8 @@ def gen_splits(n_splits, test_size, X, Y, groups=None, random_state=0):
     :param Y: Sample target data
     :param groups: Grouping of sample data for shufflesplit
     :param random_state: randomization for shuffling (default 0)
+    :param stratify: whether to keep class proportions similar across splits.
+        With groups, the test fraction is then 1/k for the nearest whole k.
     :return: splits, indices to splits, and the realized mean test/train
         sample-count ratio across those splits (used by report.py's
         between-model significance test; computed from the actual split
@@ -357,10 +389,15 @@ def gen_splits(n_splits, test_size, X, Y, groups=None, random_state=0):
     """
     from sklearn.model_selection import GroupShuffleSplit
 
-    gss = GroupShuffleSplit(
-        n_splits=n_splits, test_size=test_size, random_state=random_state
-    )
-    train_test_splits = list(gss.split(X, Y, groups=groups))
+    if stratify:
+        train_test_splits = _stratified_splits(
+            n_splits, test_size, X, Y, groups, random_state
+        )
+    else:
+        gss = GroupShuffleSplit(
+            n_splits=n_splits, test_size=test_size, random_state=random_state
+        )
+        train_test_splits = list(gss.split(X, Y, groups=groups))
     split_indices = list(range(n_splits))
     test_train_ratio = sum(
         len(test) / len(train) for train, test in train_test_splits
@@ -429,6 +466,7 @@ def train_test_kernel(
     target_n_bins=10,
     groups=None,
     revised_statistics=False,
+    tuning_scoring=None,
 ):
     """Core model fitting and predicting function
 
@@ -445,6 +483,7 @@ def train_test_kernel(
     :param groups: grouping of the samples, used when tuning
     :param revised_statistics: whether to tune the whole pipeline and to keep
         decision scores of models without predict_proba
+    :param tuning_scoring: scikit-learn scoring name for that tuning
     :return: outputs, trained classifier with sample indices
     """
     import numpy as np
@@ -470,6 +509,7 @@ def train_test_kernel(
         target_n_bins,
         None if groups is None else np.asarray(groups)[train_index],
         revised_statistics,
+        tuning_scoring,
     )
     predicted = pipe.predict(_take(X, test_index))
     try:
@@ -501,11 +541,41 @@ _PROBABILITY_METRICS = {
 _RANK_METRICS = {"roc_auc_score", "average_precision_score"}
 
 
-def calc_metric(output, metrics):
+def _probability_score(metric, metric_func, y_true, proba, classes):
+    """Score predicted probabilities, for two or more classes.
+
+    ROC AUC and average precision with more than two classes are the unweighted
+    mean over classes, each against all others. The score is NaN where the
+    metric is undefined because of the classes present in the split.
+    """
+    import numpy as np
+    from sklearn.preprocessing import label_binarize
+
+    if classes is None:
+        return metric_func(y_true, proba[:, 1])
+    present = set(np.unique(y_true))
+    if len(classes) < 2 or not present <= set(classes):
+        return np.nan  # the training rows lacked a class
+    if metric in _RANK_METRICS and len(present) < len(classes):
+        return np.nan  # the test rows lack a class
+    if len(classes) > 2 and metric in _RANK_METRICS:
+        return metric_func(label_binarize(y_true, classes=classes), proba)
+    if len(classes) > 2:
+        return metric_func(y_true, proba, labels=classes)
+    if metric in ("log_loss", "top_k_accuracy_score"):
+        return metric_func(y_true, proba[:, 1], labels=classes)
+    if metric == "brier_score_loss":
+        return metric_func(y_true, proba[:, 1], pos_label=classes[1])
+    return metric_func(y_true == classes[1], proba[:, 1])
+
+
+def calc_metric(output, metrics, classes=None):
     """Calculate the scores for the predicted outputs
 
     :param output: true, predicted output
     :param metrics: list of metrics to evaluate
+    :param classes: classes the model was trained on, in the order of its
+        predicted probabilities
     :return: list of scores and pass the output
     """
     score = []
@@ -514,8 +584,11 @@ def calc_metric(output, metrics):
         metric_func = getattr(metric_mod, metric)
         if metric in _PROBABILITY_METRICS:
             if output[2] is not None:
-                # Pass the predicted probability of the positive class.
-                score.append(metric_func(output[0], output[2][:, 1]))
+                score.append(
+                    _probability_score(
+                        metric, metric_func, output[0], output[2], classes
+                    )
+                )
                 continue
             if metric in _RANK_METRICS and len(output) > 3 and output[3].ndim == 1:
                 score.append(metric_func(output[0], output[3]))
@@ -532,6 +605,70 @@ def calc_metric(output, metrics):
             )
         score.append(metric_func(output[0], output[1]))
     return score, output
+
+
+def _shuffle_labels(y, groups, seed):
+    """Shuffle labels, moving them between groups if each group has one label."""
+    import warnings
+
+    import numpy as np
+
+    rng = np.random.RandomState(seed)
+    if groups is None or len(set(groups)) == len(y):
+        return rng.permutation(y)
+    _, first, member = np.unique(groups, return_index=True, return_inverse=True)
+    if np.array_equal(y[first][member], y):
+        return rng.permutation(y[first])[member]
+    warnings.warn(
+        "Labels differ within groups, so the permutation test shuffles rows. Its "
+        "p-values are too small if labels are more alike within groups."
+    )
+    return rng.permutation(y)
+
+
+def permuted_mean_score(
+    X, y, groups, permutation, metrics, clf_info, split_options, fit_options
+):
+    """Repeat the whole evaluation once with shuffled labels.
+
+    One shuffle applies to the training and test rows of every split, so the
+    mean score has the distribution that the data model's mean score would have
+    if features and labels were unrelated.
+
+    :param permutation: number of this shuffle, used as its seed
+    :param split_options: keyword arguments of `gen_splits`
+    :param fit_options: keyword arguments of `train_test_kernel`
+    :return: mean score over splits for each metric
+    """
+    import numpy as np
+
+    y = _shuffle_labels(np.ravel(y), groups, permutation)
+    # stratified splits depend on the labels, so they are drawn again
+    splits, split_indices, _ = gen_splits(X=X, Y=y, groups=groups, **split_options)
+    scores = []
+    for split_index in split_indices:
+        output, model = train_test_kernel(
+            X, y, splits, split_index, clf_info, False, groups=groups, **fit_options
+        )
+        classes = getattr(model[0], "classes_", None)
+        scores.append(calc_metric(output, metrics, classes)[0])
+    return [mean_of_defined(column) for column in zip(*scores)]
+
+
+def mean_of_defined(scores):
+    """Mean of the defined scores, or NaN if under half of them are defined."""
+    import numpy as np
+
+    scores = np.asarray(scores, dtype=float)
+    defined = scores[np.isfinite(scores)]
+    return np.nan if too_few_defined(scores) else defined.mean()
+
+
+def too_few_defined(scores):
+    """Whether fewer than half of the scores, or none, are defined."""
+    import numpy as np
+
+    return np.isfinite(scores).sum() < max(1, len(scores) / 2)
 
 
 def get_feature_importance(
@@ -719,6 +856,7 @@ def create_model(
     target_n_bins=10,
     groups=None,
     revised_statistics=False,
+    tuning_scoring=None,
 ):
     """Train a model with all the data
 
@@ -732,6 +870,7 @@ def create_model(
         into when computing balance_target weights
     :param groups: grouping of the samples, used when tuning
     :param revised_statistics: whether to tune the whole pipeline
+    :param tuning_scoring: scikit-learn scoring name for that tuning
     :return: training error, classifier
     """
     import numpy as np
@@ -752,6 +891,7 @@ def create_model(
         target_n_bins,
         groups,
         revised_statistics,
+        tuning_scoring,
     )
     predicted = pipe.predict(X)
     return (y, predicted), pipe

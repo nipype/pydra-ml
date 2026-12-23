@@ -105,7 +105,7 @@ by exact inverse class frequency, a continuous regression target is binned into
 imbalanced-learn-independent, regression-friendly alternative to resampling.
 
 `revised_statistics` (optional, default `false`) turns on corrections that change published
-numbers (see the README). Keep any new correction that changes default results behind it.
+numbers (see the README). `stratify`, `n_permutations`, and `tuning_scoring` are also opt-in. Keep any new correction that changes default results behind it.
 
 ### Code style
 

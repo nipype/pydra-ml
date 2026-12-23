@@ -30,6 +30,6 @@ jobs:
       - name: Install dependencies
         run: |
           uv venv
-          uv pip install --pre -e ".[test]"
+          uv pip install -e ".[test]"
       - name: Test with pytest
-        run: uv run pytest pydra_ml/tests/test_classifier.py -s
+        run: uv run --no-sync pytest pydra_ml -s

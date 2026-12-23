@@ -12,6 +12,8 @@ import seaborn as sns
 from scipy import stats
 from sklearn.metrics import accuracy_score, explained_variance_score
 
+from .tasks import mean_of_defined, too_few_defined
+
 matplotlib.use("Agg")
 
 
@@ -20,7 +22,46 @@ def save_obj(obj, path):
         pickle.dump(obj, f, pickle.HIGHEST_PROTOCOL)
 
 
-def performance_table(df, output_dir, round_decimals=2):
+def _scores_by_classifier(df, names):
+    """One column of defined scores per classifier, padded at the end with NaN."""
+    return pd.DataFrame(
+        {
+            name: df.score[df.Classifier == name].dropna().reset_index(drop=True)
+            for name in names
+        }
+    )
+
+
+def corrected_interval(scores, test_train_ratio, level=0.95):
+    """Confidence interval for the mean score over overlapping splits.
+
+    Uses the variance correction of `corrected_resampled_ttest`. It describes
+    the expected score of the modeling procedure at the training size of the
+    splits.
+
+    :return: (mean, lower, upper)
+    """
+    scores = np.asarray(scores, dtype=float)
+    mean = mean_of_defined(scores)
+    scores = scores[np.isfinite(scores)]
+    n = len(scores)
+    if n < 2 or np.isnan(mean):
+        return mean, np.nan, np.nan
+    se = np.sqrt((1.0 / n + test_train_ratio) * scores.var(ddof=1))
+    half = stats.t.ppf(0.5 + level / 2, df=n - 1) * se
+    return scores.mean(), scores.mean() - half, scores.mean() + half
+
+
+def performance_table(
+    df, output_dir, round_decimals=2, test_train_ratio=None, revised_statistics=False
+):
+    """Write the score tables.
+
+    :param test_train_ratio: if given, also write the mean score with a
+        confidence interval corrected for the overlap between splits
+    :param revised_statistics: whether to leave the appended median row out of
+        the percentile interval
+    """
     timestamp = datetime.datetime.utcnow().isoformat()
     timestamp = timestamp.replace(":", "").replace("-", "")
     output_dir = output_dir + f"performance_table-{timestamp}/"
@@ -32,14 +73,14 @@ def performance_table(df, output_dir, round_decimals=2):
         df_metric = df[df.metric == metric]
         # data
         df_metric_data = df_metric[df_metric.type == "data"]
-        df_metric_data = df_metric_data[["score", "Classifier"]]
-        dfp = df_metric_data.pivot(columns="Classifier")
-        dfp.columns = dfp.columns.droplevel()
-        df_metric_data_clean = pd.DataFrame()
-        for clf in classifier_names:
-            df_clf = dfp[clf].dropna()
-            df_clf = df_clf.reset_index(drop=True)
-            df_metric_data_clean[clf] = df_clf
+        undefined = df_metric_data[df_metric_data.score.isna()]
+        for name, count in undefined.Classifier.value_counts().items():
+            warnings.warn(
+                f"{metric} is undefined in {count} splits for {name}, for example "
+                "because the test rows hold one class. These splits are left out."
+            )
+        df_metric_data_clean = _scores_by_classifier(df_metric_data, classifier_names)
+        split_scores = df_metric_data_clean.copy()
         df_metric_data_clean_median = df_metric_data_clean.median().T
         df_metric_data_clean.loc[len(df_metric_data_clean)] = (
             df_metric_data_clean_median
@@ -56,14 +97,9 @@ def performance_table(df, output_dir, round_decimals=2):
         # null
         if "null" in df_metric.type.unique():
             df_metric_null = df_metric[df_metric.type == "null"]
-            df_metric_null = df_metric_null[["score", "Classifier"]]
-            dfp = df_metric_null.pivot(columns="Classifier")
-            dfp.columns = dfp.columns.droplevel()
-            df_metric_null_clean = pd.DataFrame()
-            for clf in df_metric_data.Classifier.unique():
-                df_clf = dfp[clf].dropna()
-                df_clf = df_clf.reset_index(drop=True)
-                df_metric_null_clean[clf] = df_clf
+            df_metric_null_clean = _scores_by_classifier(
+                df_metric_null, classifier_names
+            )
             df_metric_null_clean_median = df_metric_null_clean.median().T.round(2)
 
         # Save median score with median null score in square brackets as strings
@@ -77,11 +113,10 @@ def performance_table(df, output_dir, round_decimals=2):
             # NOT a true confidence interval -- the splits are overlapping,
             # non-independent bootstrap resamples, so there is no coverage
             # guarantee -- it is only descriptive of the observed spread.
-            interval_lower = round(
-                np.percentile(df_metric_data_clean[clf].values, 2.5), round_decimals
-            )
-            interval_upper = round(
-                np.percentile(df_metric_data_clean[clf].values, 97.5), round_decimals
+            source = split_scores if revised_statistics else df_metric_data_clean
+            interval_lower, interval_upper = (
+                round(np.nanpercentile(source[clf].values, q), round_decimals)
+                for q in (2.5, 97.5)
             )
             if "null" in df_metric.type.unique():
                 null_median = round(df_metric_null_clean_median[clf], 2)
@@ -99,7 +134,23 @@ def performance_table(df, output_dir, round_decimals=2):
                 f"test-performance-table_{metric}_with-95interval_{timestamp}.csv",
             )
         )
-    return
+        if test_train_ratio is not None:
+            rows = {
+                clf: (*corrected_interval(scores, test_train_ratio), scores.count())
+                for clf, scores in df_metric_data.groupby("Classifier").score
+            }
+            pd.DataFrame.from_dict(
+                rows,
+                orient="index",
+                columns=["mean", "ci_lower", "ci_upper", "splits_used"],
+            ).to_csv(
+                os.path.join(
+                    output_dir,
+                    f"test-performance-table_{metric}_corrected-ci_{timestamp}.csv",
+                ),
+                index_label="Classifier",
+                float_format="%.4f",
+            )
 
 
 def plot_summary(summary, output_dir=None, filename="shap_plot", plot_top_n_shap=16):
@@ -170,7 +221,9 @@ def shaps_to_summary(
     )
 
 
-def gen_report_shap_class(results, output_dir="./", plot_top_n_shap=16):
+def gen_report_shap_class(
+    results, output_dir="./", plot_top_n_shap=16, weight_by_performance=True
+):
     # Create shap_dir
     timestamp = datetime.datetime.utcnow().isoformat()
     timestamp = timestamp.replace(":", "").replace("-", "")
@@ -193,6 +246,15 @@ def gen_report_shap_class(results, output_dir="./", plot_top_n_shap=16):
 
         y_true_and_preds = model_results[1].output.output
         n_splits = len(y_true_and_preds)
+        classes = np.unique(np.concatenate([out[0] for out in y_true_and_preds]))
+        # SHAP explains the second column of predict_proba
+        positive = classes[min(1, len(classes) - 1)]
+        if len(classes) > 2:
+            warnings.warn(
+                f"The target has {len(classes)} classes. SHAP values explain the "
+                f"probability of class {positive!r} only, which the SHAP report "
+                "calls positive."
+            )
 
         shaps_n_splits = {
             "all": [],
@@ -211,19 +273,15 @@ def gen_report_shap_class(results, output_dir="./", plot_top_n_shap=16):
             y_true = y_true_and_preds[split_i][0]
             y_pred = y_true_and_preds[split_i][1]
 
-            split_performance = accuracy_score(y_true, y_pred)
+            split_performance = (
+                accuracy_score(y_true, y_pred) if weight_by_performance else 1.0
+            )
 
             # split prediction indexes into TP, TN, FP, FN, good for error auditing
             indexes = {"tp": [], "tn": [], "fp": [], "fn": []}
             for i in range(len(y_true)):
-                if y_true[i] == y_pred[i] and y_pred[i] == 1:
-                    indexes["tp"].append(i)
-                elif y_true[i] == y_pred[i] and y_pred[i] == 0:
-                    indexes["tn"].append(i)
-                elif y_true[i] != y_pred[i] and y_pred[i] == 1:
-                    indexes["fp"].append(i)
-                elif y_true[i] != y_pred[i] and y_pred[i] == 0:
-                    indexes["fn"].append(i)
+                correct = "t" if y_true[i] == y_pred[i] else "f"
+                indexes[correct + ("p" if y_pred[i] == positive else "n")].append(i)
             indexes_all[model_name].append(indexes)
 
             #  For each quadrant, obtain F shap values for P predictions,
@@ -269,7 +327,9 @@ def gen_report_shap_class(results, output_dir="./", plot_top_n_shap=16):
     save_obj(indexes_all, shap_dir + "indexes_quadrant.pkl")
 
 
-def gen_report_shap_regres(results, output_dir="./", plot_top_n_shap=16):
+def gen_report_shap_regres(
+    results, output_dir="./", plot_top_n_shap=16, weight_by_performance=True
+):
     # Create shap_dir
     timestamp = datetime.datetime.utcnow().isoformat()
     timestamp = timestamp.replace(":", "").replace("-", "")
@@ -313,6 +373,8 @@ def gen_report_shap_regres(results, output_dir="./", plot_top_n_shap=16):
             # a poor model, and an unbounded negative weight would flip the
             # sign of (and so invert the ranking of) the weighted SHAP values.
             split_performance = max(explained_variance_score(y_true, y_pred), 0.0)
+            if not weight_by_performance:
+                split_performance = 1.0
 
             # split prediction indexes into upper, median, lower, good for error auditing
             indexes = {"lp": [], "lm": [], "um": [], "up": []}
@@ -382,6 +444,13 @@ def permutation_test_pvalue(mean_score, distribution):
     /sklearn/model_selection/_validation.py#L1062
     """
 
+    distribution = np.asarray(distribution, dtype=float)
+    # A comparison with NaN is false, which would count in favor of the model.
+    if not np.isfinite(mean_score) or (
+        len(distribution) and too_few_defined(distribution)
+    ):
+        return np.nan
+    distribution = distribution[np.isfinite(distribution)]
     n_distribution = len(distribution)
     pvalue = (np.sum(np.array(distribution) >= mean_score) + 1.0) / (n_distribution + 1)
     return pvalue
@@ -414,16 +483,17 @@ def corrected_resampled_ttest(diffs, test_train_ratio):
         if a k-fold-style splitter is used instead (where it would work out
         to roughly 1/(k-1)).
     :return: (t_stat, p_value), two-sided, df = n - 1. Both are NaN if fewer
-        than 2 finite differences are available.
+        than 2 differences, or fewer than half of them, are finite.
     """
     if not (isinstance(test_train_ratio, (int, float)) and test_train_ratio > 0):
         raise ValueError(
             "test_train_ratio must be a positive number, got " f"{test_train_ratio!r}"
         )
     diffs = np.asarray(diffs, dtype=float)
+    too_few = too_few_defined(diffs)
     diffs = diffs[np.isfinite(diffs)]
     n = len(diffs)
-    if n < 2:
+    if n < 2 or too_few:
         return np.nan, np.nan
     mean_diff = diffs.mean()
     var_diff = diffs.var(ddof=1)
@@ -459,17 +529,52 @@ def _holm_adjust(pvalues):
     return adjusted
 
 
-def compute_pairwise_stats(df, test_train_ratio, metric_name=None):
+def null_model_test(df, test_train_ratio, metric_name=None):
+    """Test whether each classifier scores better than its own null model.
+
+    Both are fit and scored on the same splits, so their per-split differences
+    go into a one-sided `corrected_resampled_ttest`. Unlike the permutation
+    p-value on the diagonal of `compute_pairwise_stats`, this compares a mean
+    with a mean.
+
+    :return: data frame with one row per classifier: mean_difference, t, pvalue,
+        and the Holm-adjusted pvalue
+    """
+    sign = -1.0 if metric_name in _LOWER_IS_BETTER_METRICS else 1.0
+    rows = {}
+    for name, group in df.groupby("Classifier"):
+        wide = group.pivot(index="split", columns="type", values="score")
+        if not {"data", "null"} <= set(wide.columns):
+            rows[name] = (np.nan, np.nan, np.nan)
+            continue
+        diffs = sign * (wide["data"] - wide["null"]).values
+        t_stat, two_sided = corrected_resampled_ttest(diffs, test_train_ratio)
+        p = two_sided / 2 if t_stat > 0 else 1 - two_sided / 2
+        rows[name] = (mean_of_defined(diffs), t_stat, p)
+    table = pd.DataFrame.from_dict(
+        rows, orient="index", columns=["mean_difference", "t", "pvalue"]
+    )
+    table["adjusted_pvalue"] = _holm_adjust(table["pvalue"])
+    return table
+
+
+def compute_pairwise_stats(
+    df,
+    test_train_ratio,
+    metric_name=None,
+    revised_statistics=False,
+    permuted_means=None,
+):
     """Compare each pair of classifiers' per-split scores.
 
     When comparing a classifier to itself, compare to its own null
     (permuted-label) distribution with the Ojala & Garriga (2010) Test 1
     permutation p-value. Unlike the off-diagonal comparison below, this is
-    conservative rather than exactly calibrated: it compares a *mean* over
-    splits to a reference distribution of *individual* per-split null
-    scores, whose spread is larger than that of the mean, so it under- (not
-    over-) rejects. It also has a coarse floor of 1/(n_splits+1) on the
-    achievable p-value.
+    very conservative: it compares a *mean* over splits to a reference
+    distribution of *individual* per-split null scores, whose spread is larger
+    than that of the mean, so it rarely rejects even for good models. It also
+    cannot go below 1/(n_splits+1). `null_model_test` does not have these
+    problems and replaces the diagonal when `revised_statistics` is set.
 
     Comparing two different classifiers instead uses a paired test on their
     per-split score differences (joined on the "split" column, so the two
@@ -489,6 +594,12 @@ def compute_pairwise_stats(df, test_train_ratio, metric_name=None):
     :param metric_name: The metric these scores are for. Used only to flip
         comparison direction for metrics in `_LOWER_IS_BETTER_METRICS`
         (e.g. brier_score_loss), where a lower score is the better one.
+    :param revised_statistics: Use `null_model_test` on the diagonal, and count
+        each pair of classifiers once in the Holm correction instead of twice.
+    :param permuted_means: For each classifier, its mean score in complete runs
+        with shuffled labels (`tasks.permuted_mean_score`). When given, the
+        diagonal compares the mean score with these means, with a Holm
+        correction across classifiers.
     :return: (effects, pvalues, adjusted_pvalues) -- Holm-corrected p-values
         for the off-diagonal (between-classifier) entries only, since the
         diagonal (self-vs-null) entries are a different test family; the
@@ -528,7 +639,7 @@ def compute_pairwise_stats(df, test_train_ratio, metric_name=None):
                 off_diag_positions.append((idx1, idx2))
                 off_diag_pvalues.append(pval)
             else:
-                mean_score = sign * np.mean(group1df["score"].values)
+                mean_score = sign * mean_of_defined(group1df["score"])
                 distribution = sign * group1nulldf["score"].values
                 pval = permutation_test_pvalue(mean_score, distribution)
                 stat = 0  # no comparable t-statistic for the null-distribution test
@@ -538,9 +649,31 @@ def compute_pairwise_stats(df, test_train_ratio, metric_name=None):
 
     adjusted_pvalues = pvalues.copy()
     if off_diag_pvalues:
+        if revised_statistics:
+            upper = [i for i, (row, col) in enumerate(off_diag_positions) if row < col]
+            off_diag_positions = [off_diag_positions[i] for i in upper]
+            off_diag_pvalues = [off_diag_pvalues[i] for i in upper]
         holm = _holm_adjust(off_diag_pvalues)
         for (idx1, idx2), adj in zip(off_diag_positions, holm):
             adjusted_pvalues[idx1, idx2] = adj
+            if revised_statistics:
+                adjusted_pvalues[idx2, idx1] = adj
+    if revised_statistics:
+        null_test = null_model_test(df, test_train_ratio, metric_name).loc[order]
+        np.fill_diagonal(effects, null_test["t"])
+        np.fill_diagonal(pvalues, null_test["pvalue"])
+        np.fill_diagonal(adjusted_pvalues, null_test["adjusted_pvalue"])
+    if permuted_means:
+        tests = [
+            permutation_test_pvalue(
+                sign * mean_of_defined(data_by_clf[name]["score"]),
+                sign * np.asarray(permuted_means[name], dtype=float),
+            )
+            for name in order
+        ]
+        np.fill_diagonal(effects, 0)  # no t-statistic
+        np.fill_diagonal(pvalues, tests)
+        np.fill_diagonal(adjusted_pvalues, _holm_adjust(tests))
     return effects, pvalues, adjusted_pvalues
 
 
@@ -604,6 +737,7 @@ def gen_report(
     gen_shap=True,
     output_dir="./",
     plot_top_n_shap=16,
+    revised_statistics=False,
 ):
     if len(results) == 0:
         raise ValueError("results is empty")
@@ -631,9 +765,37 @@ def gen_report(
                 else:
                     df = pd.concat([df, pd.DataFrame([new_row])], ignore_index=True)
 
+    # {metric: {classifier: mean score in each run with shuffled labels}}
+    permuted_means = {metric: {} for metric in metrics}
+    for params, result in results:
+        runs = getattr(result.output, "permuted_mean_scores", None)
+        if runs:
+            for metric, means in zip(metrics, zip(*runs)):
+                permuted_means[metric][
+                    labels[repr(params[prefix + ".clf_info"])]
+                ] = means
+
     # Generate table of median performance with 95% interval across splits
     # df_all = performance_table(results, prefix, output_dir, metrics, round_decimals=2)
-    performance_table(df, output_dir, round_decimals=2)
+    performance_table(
+        df,
+        output_dir,
+        round_decimals=2,
+        test_train_ratio=test_train_ratio,
+        revised_statistics=revised_statistics,
+    )
+    n_null = df["split"].nunique() if "null" in df["type"].values else 0
+    source = "splits"
+    if any(permuted_means[metrics[0]].values()):
+        n_null = len(next(iter(permuted_means[metrics[0]].values())))
+        source = "permutations"
+    elif revised_statistics:
+        n_null = 0  # a t-test has no such limit
+    if 0 < n_null < 19:
+        warnings.warn(
+            f"With {n_null} {source}, the null-model p-values on the diagonal "
+            f"cannot go below {1 / (n_null + 1):.2f}."
+        )
 
     # Plot distribution of scores
     import datetime
@@ -670,7 +832,11 @@ def gen_report(
         # Create comparison stats table if the metric is a score
         if "score" in name:
             effects, pvalues, adjusted_pvalues = compute_pairwise_stats(
-                subdf, test_train_ratio, metric_name=name
+                subdf,
+                test_train_ratio,
+                metric_name=name,
+                revised_statistics=revised_statistics,
+                permuted_means=permuted_means[name],
             )
             sns.set(style="whitegrid", palette="pastel", color_codes=True)
             sns.set_context("talk")
@@ -699,6 +865,8 @@ def gen_report(
                     pvalues=pvalues,
                     adjusted_pvalues=adjusted_pvalues,
                     order=order,
+                    null_model_test=null_model_test(subdf, test_train_ratio, name),
+                    permuted_means=permuted_means[name],
                 ),
                 f"stats-{name}-{timestamp}.pkl",
             )
@@ -718,9 +886,15 @@ def gen_report(
         ]
         if any([True for x in metrics if x in reg_metrics]):
             gen_report_shap_regres(
-                results, output_dir=output_dir, plot_top_n_shap=plot_top_n_shap
+                results,
+                output_dir=output_dir,
+                plot_top_n_shap=plot_top_n_shap,
+                weight_by_performance=not revised_statistics,
             )
         else:
             gen_report_shap_class(
-                results, output_dir=output_dir, plot_top_n_shap=plot_top_n_shap
+                results,
+                output_dir=output_dir,
+                plot_top_n_shap=plot_top_n_shap,
+                weight_by_performance=not revised_statistics,
             )

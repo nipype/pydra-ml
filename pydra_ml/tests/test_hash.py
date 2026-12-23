@@ -155,12 +155,13 @@ def _rewrite(csv, text, edit):
 
 def test_read_file_sees_csv_edited_in_place(tmp_path):
     from pydra_ml.classifier import ReadFile
+    from pydra_ml.tasks import unwrap
 
     csv, cache, X = tmp_path / "data.csv", tmp_path / "cache", []
     for edit, rows in enumerate((["1,2,0", "3,4,1"], ["5,6,0", "7,8,1"])):
         _rewrite(csv, "\n".join(["a,b,target", *rows]) + "\n", edit)
         task = ReadFile(filename=csv, x_indices=[0, 1], target_vars=("target",))
-        X.append(task(cache_root=cache).X.tolist())
+        X.append(unwrap(task(cache_root=cache).X).tolist())
     assert X == [[[1, 2], [3, 4]], [[5, 6], [7, 8]]]
 
 

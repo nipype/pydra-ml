@@ -72,6 +72,8 @@ def TrainTestKernel(
     permute: ty.Any,
     balance_target: bool = False,
     target_n_bins: int = 10,
+    groups: ty.Any = None,
+    revised_statistics: bool = False,
 ) -> tuple[ty.Any, ty.Any]:
     return train_test_kernel(
         unwrap(X),
@@ -82,6 +84,8 @@ def TrainTestKernel(
         permute,
         balance_target,
         target_n_bins,
+        unwrap(groups),
+        revised_statistics,
     )
 
 
@@ -142,9 +146,18 @@ def CreateModel(
     permute: ty.Any,
     balance_target: bool = False,
     target_n_bins: int = 10,
+    groups: ty.Any = None,
+    revised_statistics: bool = False,
 ) -> tuple[ty.Any, ty.Any]:
     return create_model(
-        unwrap(X), unwrap(y), clf_info, permute, balance_target, target_n_bins
+        unwrap(X),
+        unwrap(y),
+        clf_info,
+        permute,
+        balance_target,
+        target_n_bins,
+        unwrap(groups),
+        revised_statistics,
     )
 
 
@@ -185,6 +198,7 @@ def MLWorkflow(
     target_n_bins: int = 10,
     categorical_vars: ty.Any = None,
     file_digest: ty.Any = None,
+    revised_statistics: bool = False,
 ) -> tuple[ty.Any, ty.Any, ty.Any, ty.Any, ty.Any, ty.Any, ty.Any, ty.Any]:
     readcsv = workflow.add(
         ReadFile(
@@ -218,6 +232,8 @@ def MLWorkflow(
             permute=permute,
             balance_target=balance_target,
             target_n_bins=target_n_bins,
+            groups=readcsv.groups,
+            revised_statistics=revised_statistics,
         ).split("split_index", split_index=gensplit.split_indices),
         name="fit_clf",
     )
@@ -268,6 +284,8 @@ def MLWorkflow(
             permute=permute,
             balance_target=balance_target,
             target_n_bins=target_n_bins,
+            groups=readcsv.groups,
+            revised_statistics=revised_statistics,
         ),
         name="create_model",
     )
@@ -306,6 +324,9 @@ SPEC_DEFAULTS = {
     "plot_top_n_shap": 16,
     "balance_target": False,
     "target_n_bins": 10,
+    # Corrections that change the numbers an existing spec produces. See
+    # "Revised statistics" in the README.
+    "revised_statistics": False,
 }
 
 
@@ -344,6 +365,7 @@ def gen_workflow(inputs, cache_dir=None, cache_locations=None):
         target_n_bins=inputs["target_n_bins"],
         categorical_vars=inputs["categorical_vars"],
         file_digest=file_digest,
+        revised_statistics=inputs["revised_statistics"],
     ).split(["clf_info", "permute"], clf_info=clf_infos, permute=permutes)
     return WorkflowSpec(wf=wf, cache_dir=cache_dir, inputs=inputs)
 
@@ -434,6 +456,7 @@ def run_workflow(spec, worker, worker_args, specfile="localspec"):
         test_train_ratio=test_train_ratio,
         gen_shap=inputs["gen_shap"],
         plot_top_n_shap=inputs["plot_top_n_shap"],
+        revised_statistics=inputs["revised_statistics"],
     )
     os.chdir(cwd)
     return result

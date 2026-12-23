@@ -44,7 +44,7 @@ pydraml -s specification.json -p dask "address=tcp://host:8786"
 
 - **`classifier.py`** — Builds and runs the Pydra workflow DAG (`gen_workflow`, `run_workflow`). The workflow splits on `clf_info` (one per classifier) and `permute` (true/false for null models), runs tasks in parallel, then combines results.
 
-- **`report.py`** — Post-processing: generates violin plots, pairwise statistical comparison heatmaps (empirical p-values), performance tables (median + 95% CI), and SHAP summary plots/CSVs. Classification uses TP/TN/FP/FN quadrant analysis; regression uses quartile analysis.
+- **`report.py`** — Post-processing: generates violin plots, pairwise statistical comparison heatmaps (corrected resampled t-test between models, empirical p-value against the null model), performance tables (median + 95% CI), and SHAP summary plots/CSVs. Classification uses TP/TN/FP/FN quadrant analysis; regression uses quartile analysis.
 
 - **`cli.py`** — Click-based CLI. Parses the JSON spec file, validates it, then calls `gen_workflow` / `run_workflow`.
 
@@ -103,6 +103,9 @@ weights inversely proportional to target frequency — a classification target i
 by exact inverse class frequency, a continuous regression target is binned into
 `target_n_bins` bins first (see `tasks._target_sample_weights`). This is the
 imbalanced-learn-independent, regression-friendly alternative to resampling.
+
+`revised_statistics` (optional, default `false`) turns on corrections that change published
+numbers (see the README). Keep any new correction that changes default results behind it.
 
 ### Code style
 

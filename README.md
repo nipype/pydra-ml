@@ -175,6 +175,24 @@ Categories stored as numbers, such as a stage coded 1 to 4, must be listed by na
 Without `categorical_vars`, the features are passed to the models unchanged, as before.
 See `examples/classification_mixed_spec.json`.
 
+## Revised statistics
+
+`"revised_statistics": true` changes five calculations:
+
+| Calculation | Default | Revised |
+| --- | --- | --- |
+| Data model against null model | Mean score against the null model's scores in single splits. Very conservative. | One-sided corrected t-test on the per-split differences, with a Holm correction across models. |
+| Holm correction between models | Each pair is counted twice. | Each pair is counted once. |
+| 95% interval across splits | The median is added to the scores before the percentiles are taken. | Percentiles of the scores alone. |
+| ROC AUC and average precision without `predict_proba` | Computed from predicted labels. | Computed from `decision_function`. |
+| Grid search in one step of a list | Tunes that step on rows that earlier steps already changed. | Tunes the whole pipeline and keeps the rows of a group in the same fold. Uses balanced accuracy if a step resamples. |
+
+The revised comparison with the null model is also saved in the statistics pickle of every
+run, under `null_model_test`.
+
+Steps with a `random_state` that the spec leaves unset are seeded with the split number, and
+the final model with 0, so that repeated runs agree.
+
 ## `clf_info` specification
 
 This is a list of classifiers from scikit learn and uses an array to encode:
@@ -211,6 +229,10 @@ for example with SMOTE:
    ["sklearn.tree", "DecisionTreeClassifier", {"max_depth": 5}]
   ]
 ```
+
+- *revised_statistics* (optional, default `false`): Boolean indicating whether to use the
+  corrections described in **Revised statistics** below. They change scores, intervals,
+  and p-values, so they are off unless requested.
 
 Alternatively, most scikit-learn classifiers accept a `class_weight` parameter
 (e.g., `{"class_weight": "balanced"}`) as a resampling-free way to handle
@@ -366,7 +388,18 @@ without null distribution trained on permuted labels)
 - `performance_table-{timestamp}` folder:
   - `test-performance-table_{metric}_all-splits_{timestamp).csv` with the test performance of each the model/s trained on each bootstrapping split and median score
   - `test-performance-table_{metric}_with-95interval_{timestamp}.csv` with the median score and 95% interval across splits (not a true confidence interval, since splits are overlapping bootstrap resamples rather than independent draws) and median score of null model if available: `median score [95% interval; median null score]`
-- `stats-{metric}-{timestamp}.png`: one figure per any metric with the word `score` in it, containing a one tailed statistical comparison(row > column) of models using an empirical p-value, a common and effective measure for evaluating classifier performance (see Definition 1 in Ojala & Garriga, 2010) as implemented in [sklearn](https://github.com/scikit-learn/scikit-learn/blob/2beed5584/sklearn/model_selection/_validation.py#L1062). Annotation = p-value, color = significant over alpha level of 0.05.  The p-value represents the fraction of column-model scores where the row-model classifier had a higher mean performance (e.g., a p-value of 0.02 indicates that the mean score of a row model is higher than 98% of column-model scores). Data model vs. null model is displayed on the diagonal. The actual numeric values are stored in a correspondingly named pkl file.
+  - `test-performance-table_{metric}_corrected-ci_{timestamp}.csv` with the mean score and a 95% confidence interval that allows for the overlap between splits (Nadeau & Bengio, 2003). It describes the modeling procedure, not the final model.
+- `stats-{metric}-{timestamp}.png`: one figure for each metric with the word `score` in its
+  name. Annotations are p-values; color marks results below 0.05.
+  - Off the diagonal, two models are compared with a two-sided corrected resampled t-test
+    (Nadeau & Bengio, 2003) on their per-split score differences. A Holm correction covers
+    all pairs. The test allows for the overlap between splits but is slightly liberal: in
+    simulations with two equal models it rejected in 6% to 7% of runs at the 0.05 level.
+  - On the diagonal, each model is compared with its null model using an empirical p-value
+    (Definition 1 in Ojala & Garriga, 2010). It cannot go below `1 / (n_splits + 1)` and is
+    very conservative, so a large value is not evidence that a model performs at chance.
+    See **Revised statistics**.
+  - The numeric values are stored in a pickle with the same name.
 - `shap-{timestamp}` dir
     - SHAP values are computed for each prediction in each split's test set
     (e.g., 30 bootstrapping splits with 100 prediction will create (30,100) array).

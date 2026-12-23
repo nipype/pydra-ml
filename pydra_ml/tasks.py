@@ -187,6 +187,109 @@ def _update_params(module, name, params, single):
     return params
 
 
+def _set_seeds(pipe, seed):
+    """Seed every step whose random_state was left unset."""
+    unset = {
+        name: seed
+        for name, value in pipe.get_params(deep=True).items()
+        if name.split("__")[-1] == "random_state" and value is None
+    }
+    return pipe.set_params(**unset)
+
+
+def _tune_pipeline(pipe):
+    """Move each step's grid search out to a search over the whole pipeline.
+
+    A search inside one step sees rows that earlier steps already resampled,
+    scaled, or selected features from, using the rows it validates on. With
+    oversampling, copies of one row land on both sides of its folds.
+
+    :return: the pipeline without inner searches, and its grid (None if no step
+        has one)
+    """
+    from itertools import product
+
+    from sklearn.model_selection import GridSearchCV
+
+    steps, grids = [], []
+    for name, step in pipe.steps:
+        if isinstance(step, GridSearchCV):
+            grid = step.param_grid
+            grid = [grid] if isinstance(grid, dict) else grid
+            grids.append([{f"{name}__{k}": v for k, v in g.items()} for g in grid])
+            step = step.estimator
+        steps.append((name, step))
+    if not grids:
+        return pipe, None
+    combined = [
+        {k: v for g in parts for k, v in g.items()} for parts in product(*grids)
+    ]
+    return Pipeline(steps), combined
+
+
+def _warn_if_tuning_resampled_rows(pipe):
+    """Warn when a step's grid search only sees rows made by a sampler."""
+    import warnings
+
+    from sklearn.model_selection import GridSearchCV
+
+    resampled = False
+    for name, step in pipe.steps:
+        if resampled and isinstance(step, GridSearchCV):
+            warnings.warn(
+                f"The grid search in {name} runs after a resampling step, so its "
+                "folds can share copies of one row and it tends to pick settings "
+                'that overfit. The spec option "revised_statistics": true tunes '
+                "the whole pipeline instead."
+            )
+        resampled = resampled or hasattr(step, "fit_resample")
+
+
+def _fit_pipeline(
+    clf_info,
+    X,
+    y,
+    seed,
+    balance_target=False,
+    target_n_bins=10,
+    groups=None,
+    revised_statistics=False,
+):
+    """Build, seed, and fit the pipeline for a ``clf_info`` entry."""
+    pipe = build_pipeline(clf_info, categorical=hasattr(X, "iloc"))
+    grid = None
+    if revised_statistics:
+        pipe, grid = _tune_pipeline(pipe)
+    _set_seeds(pipe, seed)
+    if grid is None:
+        _warn_if_tuning_resampled_rows(pipe)
+        _fit_with_optional_target_weights(pipe, X, y, balance_target, target_n_bins)
+    else:
+        from sklearn.base import is_classifier
+        from sklearn.model_selection import (
+            GridSearchCV,
+            GroupKFold,
+            StratifiedGroupKFold,
+        )
+
+        # rows of one group stay together, as in the outer splits
+        groups = range(len(y)) if groups is None else groups
+        splitter = StratifiedGroupKFold if is_classifier(pipe) else GroupKFold
+        folds = splitter(min(5, len(set(groups))))
+        # Plain accuracy on the untouched validation rows would reward ignoring
+        # the rare class that the sampler was added for.
+        resamples = any(hasattr(step, "fit_resample") for _, step in pipe.steps)
+        search = GridSearchCV(
+            pipe,
+            grid,
+            cv=list(folds.split(X, y, groups)),
+            scoring="balanced_accuracy" if resamples else None,
+        )
+        _fit_with_optional_target_weights(search, X, y, balance_target, target_n_bins)
+        pipe = search.best_estimator_
+    return _mark_fit(pipe)
+
+
 def build_pipeline(clf_info, categorical=False):
     """Build the pipeline that a ``clf_info`` entry describes.
 
@@ -301,14 +404,15 @@ def _fit_with_optional_target_weights(pipe, X, y, balance_target, target_n_bins)
         pipe.fit(X, y)
         return
     weights = _target_sample_weights(y, n_bins=target_n_bins)
-    final_step_name = pipe.steps[-1][0]
+    steps = pipe.steps if hasattr(pipe, "steps") else pipe.estimator.steps
+    final_step_name = steps[-1][0]
     try:
         pipe.fit(X, y, **{f"{final_step_name}__sample_weight": weights})
     except TypeError as e:
         import warnings
 
         warnings.warn(
-            f"balance_target is set, but {pipe.steps[-1][1]} does not accept "
+            f"balance_target is set, but {steps[-1][1]} does not accept "
             f"sample_weight, so it will be fit unweighted instead.\n\t{e}\n"
         )
         pipe.fit(X, y)
@@ -323,6 +427,8 @@ def train_test_kernel(
     permute,
     balance_target=False,
     target_n_bins=10,
+    groups=None,
+    revised_statistics=False,
 ):
     """Core model fitting and predicting function
 
@@ -336,11 +442,13 @@ def train_test_kernel(
         sample weights, to counter a skewed/imbalanced target
     :param target_n_bins: number of bins to discretize a continuous target
         into when computing balance_target weights
+    :param groups: grouping of the samples, used when tuning
+    :param revised_statistics: whether to tune the whole pipeline and to keep
+        decision scores of models without predict_proba
     :return: outputs, trained classifier with sample indices
     """
     import numpy as np
 
-    pipe = build_pipeline(clf_info, categorical=hasattr(X, "iloc"))
     train_index, test_index = train_test_split[split_index]
     y = y.ravel()
     X = _model_input(X)
@@ -351,16 +459,28 @@ def train_test_kernel(
         y_train = y[np.random.RandomState(split_index).permutation(train_index)]
     else:
         y_train = y[train_index]
-    _fit_with_optional_target_weights(
-        pipe, _take(X, train_index), y_train, balance_target, target_n_bins
+    # The split index as seed makes runs repeatable while the splits still
+    # reflect the randomness of the learning algorithm.
+    pipe = _fit_pipeline(
+        clf_info,
+        _take(X, train_index),
+        y_train,
+        split_index,
+        balance_target,
+        target_n_bins,
+        None if groups is None else np.asarray(groups)[train_index],
+        revised_statistics,
     )
-    _mark_fit(pipe)
     predicted = pipe.predict(_take(X, test_index))
     try:
         predicted_proba = pipe.predict_proba(_take(X, test_index))
     except AttributeError:
         predicted_proba = None
-    return (y[test_index], predicted, predicted_proba), (pipe, train_index, test_index)
+    output = (y[test_index], predicted, predicted_proba)
+    if revised_statistics and predicted_proba is None:
+        if hasattr(pipe, "decision_function"):
+            output += (pipe.decision_function(_take(X, test_index)),)
+    return output, (pipe, train_index, test_index)
 
 
 # sklearn.metrics functions that score predicted probabilities of the
@@ -374,6 +494,11 @@ _PROBABILITY_METRICS = {
     "brier_score_loss",
     "top_k_accuracy_score",
 }
+
+
+# Probability metrics that use only the order of the scores, so that a
+# decision_function serves as well as a probability.
+_RANK_METRICS = {"roc_auc_score", "average_precision_score"}
 
 
 def calc_metric(output, metrics):
@@ -392,13 +517,18 @@ def calc_metric(output, metrics):
                 # Pass the predicted probability of the positive class.
                 score.append(metric_func(output[0], output[2][:, 1]))
                 continue
+            if metric in _RANK_METRICS and len(output) > 3 and output[3].ndim == 1:
+                score.append(metric_func(output[0], output[3]))
+                continue
             import warnings
 
             warnings.warn(
                 f"{metric} expects predicted probabilities, but this "
                 "pipeline's final estimator does not implement "
                 "predict_proba; falling back to hard predicted labels, "
-                "which can badly misrepresent this metric."
+                "which can badly misrepresent this metric. For ranking metrics, "
+                'the spec option "revised_statistics": true uses the '
+                "decision_function instead."
             )
         score.append(metric_func(output[0], output[1]))
     return score, output
@@ -498,6 +628,7 @@ def get_permutation_importance(
         y[test_index].ravel(),
         scoring=permutation_importance_scoring,
         n_repeats=permutation_importance_n_repeats,
+        random_state=0,
     )
     permutation_feature_importance = results.importances_mean
     return permutation_feature_importance
@@ -544,6 +675,7 @@ def get_shap(X, permute, model, gen_shap=False, nsamples="auto", l1_reg="aic"):
     if permute or not gen_shap:
         return []
     pipe, train_index, test_index = model
+    import numpy as np
     import shap
 
     if hasattr(pipe, "predict_proba"):
@@ -567,13 +699,27 @@ def get_shap(X, permute, model, gen_shap=False, nsamples="auto", l1_reg="aic"):
         X = codes
     else:
         explainer = shap.KernelExplainer(predict_fn, shap.kmeans(X[train_index], 5))
-    shaps = explainer.shap_values(
-        X[test_index], nsamples=nsamples, l1_reg=l1_reg, silent=True
-    )
-    return shaps
+    # KernelExplainer draws from numpy's global generator
+    state = np.random.get_state()
+    np.random.seed(0)
+    try:
+        return explainer.shap_values(
+            X[test_index], nsamples=nsamples, l1_reg=l1_reg, silent=True
+        )
+    finally:
+        np.random.set_state(state)
 
 
-def create_model(X, y, clf_info, permute, balance_target=False, target_n_bins=10):
+def create_model(
+    X,
+    y,
+    clf_info,
+    permute,
+    balance_target=False,
+    target_n_bins=10,
+    groups=None,
+    revised_statistics=False,
+):
     """Train a model with all the data
 
     :param X: Input features
@@ -584,11 +730,12 @@ def create_model(X, y, clf_info, permute, balance_target=False, target_n_bins=10
         sample weights, to counter a skewed/imbalanced target
     :param target_n_bins: number of bins to discretize a continuous target
         into when computing balance_target weights
+    :param groups: grouping of the samples, used when tuning
+    :param revised_statistics: whether to tune the whole pipeline
     :return: training error, classifier
     """
     import numpy as np
 
-    pipe = build_pipeline(clf_info, categorical=hasattr(X, "iloc"))
     X = _model_input(X)
     y = y.ravel()
     if permute:
@@ -596,7 +743,15 @@ def create_model(X, y, clf_info, permute, balance_target=False, target_n_bins=10
         y_fit = y[np.random.RandomState(0).permutation(len(y))]
     else:
         y_fit = y
-    _fit_with_optional_target_weights(pipe, X, y_fit, balance_target, target_n_bins)
-    _mark_fit(pipe)
+    pipe = _fit_pipeline(
+        clf_info,
+        X,
+        y_fit,
+        0,
+        balance_target,
+        target_n_bins,
+        groups,
+        revised_statistics,
+    )
     predicted = pipe.predict(X)
     return (y, predicted), pipe

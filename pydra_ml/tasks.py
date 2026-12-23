@@ -1,14 +1,40 @@
 #!/usr/bin/env python
 
+import io
+import pickle
 import typing as ty
 
+import numpy as np
 from imblearn.pipeline import Pipeline
 from pydra.utils.hash import Cache, register_serializer
+from sklearn.base import BaseEstimator
+
+PICKLE_PROTOCOL = 5  # pinned so the hash does not follow the interpreter's default
+
+
+class _ContentPickler(pickle.Pickler):
+    """Pickler whose bytes depend only on content, not object identity or memory layout."""
+
+    def __init__(self, file):
+        super().__init__(file, protocol=PICKLE_PROTOCOL)
+        self.fast = True  # no memo: shared and distinct equal objects pickle alike
+
+    def reducer_override(self, obj):
+        if type(obj) is not np.ndarray:
+            return NotImplemented
+        if obj.dtype.hasobject:
+            values = obj.ravel().tolist()
+        else:
+            values = np.ascontiguousarray(obj).tobytes()
+        return np.ndarray, (obj.dtype, obj.shape, values)
 
 
 @register_serializer
-def bytes_repr_Pipeline(obj: Pipeline, cache: Cache):
-    yield str(obj).encode()
+def bytes_repr_estimator(obj: BaseEstimator, cache: Cache):
+    """Hash an estimator by its content pickle: class, parameters and fitted state."""
+    buffer = io.BytesIO()
+    _ContentPickler(buffer).dump(obj)
+    yield buffer.getvalue()
 
 
 def read_file(filename, x_indices=None, target_vars=None, group=None):

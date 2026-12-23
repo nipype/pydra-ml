@@ -10,17 +10,17 @@ easily. This application leverages Pydra's powerful splitters and combiners to
 scale across a set of classifiers and metrics. It will also use Pydra's caching
 to:
 
-1. Efficiently train models using nested bootstrapping (with k-fold cross-validation performed in inner loop for hyperparameter tuning)
+1. Efficiently train models on repeated random train-test splits (with k-fold cross-validation performed in inner loop for hyperparameter tuning)
 
 2. **Compare *some* scikit-learn pipelines** in addition to base
   classifiers (i.e., showing the distribution of performance of different models side-by-side).
 
   ![alt text](https://github.com/danielmlow/pydra-ml/blob/master/examples/test-roc_auc_score-example.png?raw=true)
-  The distribution of performance from models trained on true labels (blue) and trained on permuted labels (orange) over 50 bootstrapping splits.
+  The distribution of performance from models trained on true labels (blue) and trained on permuted labels (orange) over 50 train-test splits.
 
 
   ![alt text](https://github.com/danielmlow/pydra-ml/blob/master/examples/test_performance_with_null_roc_auc_score.png?raw=true)
-  Median performance across 50 bootstrapping splits (95% interval across splits; median performance of null model)
+  Median performance across 50 train-test splits (95% interval across splits; median performance of null model)
 
 
 3. Save models and **not redo model training and evaluation** when new metrics are added, or when
@@ -33,7 +33,7 @@ number of iterations (`n_splits`) is increased. Just change spec file and it wil
 
     ![alt text](https://github.com/danielmlow/pydra-ml/blob/master/examples/shap_example.png?raw=true)
 
-    Each bootstrapping split of the data may create its own model (e.g., different weights or best hyperparameters). For each split, we take the average of the absolute SHAP values across all test predictions. We then compute the average SHAP values across all splits.
+    Each train-test split of the data may create its own model (e.g., different weights or best hyperparameters). For each split, we take the average of the absolute SHAP values across all test predictions. We then compute the average SHAP values across all splits.
 
 
 
@@ -45,6 +45,13 @@ pydraml requires Python 3.11+.
 
 ```
 pip install pydra-ml
+```
+
+For the pydra version that this package is developed with, use uv, which follows the pin in
+`[tool.uv.sources]` in `pyproject.toml`. pip does not.
+
+```
+uv pip install "pydra-ml @ git+https://github.com/nipype/pydra-ml@master"
 ```
 
 ## CLI usage
@@ -93,7 +100,7 @@ With the plugin option you can use local multiprocessing
 $ pydraml -s ../classification_cancer_short-spec.json -p cf "n_procs=8"
 ```
 
-or execution via dask.
+or execution via dask, which needs a separate `pydra-workers-dask` plugin for your pydra version.
 
 ```
 $ pydraml -s ../classification_cancer_short-spec.json -p dask "address=tcp://192.168.1.154:8786"
@@ -109,6 +116,8 @@ will want to generate `x_indices` programmatically.
   named `group` to support `GroupShuffleSplit`, else each sample is treated as a
   group.
 - *x_indices*: Numeric (0-based) or string list of column names to use as input features. Careful with not including output or target variables here.
+- *categorical_vars* (optional): feature columns that hold categories, or `"auto"`. See
+  **Categorical columns** below.
 - *target_vars*: String list of target variable (at present only one is supported)
 - *group_var*: String to indicate column to use for grouping
 - *n_splits*: Number of shuffle split iterations to use
@@ -134,6 +143,100 @@ top first feature.
   target into when computing `balance_target` weights. Ignored if the target already
   has fewer unique values than this (e.g. a classification target), in which case
   weights are the exact inverse class frequency instead.
+
+## Categorical columns
+
+List the feature columns that hold categories in `categorical_vars`, by name or by
+0-based position in the file. They must also be in `x_indices`.
+
+```json
+"x_indices": ["age", "bmi", "site", "stage"],
+"categorical_vars": ["site", "stage"]
+```
+
+Use `"categorical_vars": "auto"` to select every feature column that is not numeric.
+Categories stored as numbers, such as a stage coded 1 to 4, must be listed by name.
+
+- **A single model**, such as `["sklearn.svm", "SVC", {}]`, is placed after
+  [skrub](https://skrub-data.org)'s `TableVectorizer`, mean imputation with
+  missing-value indicators, and scaling. Columns with fewer than 40 categories are
+  one-hot encoded; columns with more are encoded from the text of their labels.
+- **A list of steps** is used as written and receives a data frame, so its first step
+  must handle categories, for example `["skrub", "TableVectorizer"]`.
+- Every step is fit on the training rows of each split. A category that appears only in
+  the test rows is encoded as all zeros.
+- A missing category is encoded as its own level. pandas reads labels such as `NA`,
+  `None` and `null` in the CSV as missing.
+- SHAP and permutation importance are reported per original column. For data with
+  categories, SHAP uses up to 50 training rows as its background.
+- `feature_importance` (`coef_` and similar) has one value per encoded column. Get their
+  names from the fitted pipeline with `pipeline[:-1].get_feature_names_out()`.
+
+Without `categorical_vars`, the features are passed to the models unchanged, as before.
+See `examples/classification_mixed_spec.json`.
+
+## Statistics
+
+Version 1.0 changed the default statistics, so results differ from those of earlier
+versions. To get the older ones, set:
+
+```json
+"revised_statistics": false,
+"stratify": false,
+"n_permutations": 0
+```
+
+Results still differ for models with a `random_state` that the spec leaves unset, which were
+not repeatable before.
+
+### Corrections
+
+`revised_statistics` changes six calculations:
+
+| Calculation | `false` | `true` (default) |
+| --- | --- | --- |
+| Data model against null model | Mean score against the null model's scores in single splits. Very conservative. | One-sided corrected t-test on the per-split differences, with a Holm correction across models. Used where the permutation test is not. |
+| Holm correction between models | Each pair is counted twice. | Each pair is counted once. |
+| 95% interval across splits | The median is added to the scores before the percentiles are taken. | Percentiles of the scores alone. |
+| ROC AUC and average precision without `predict_proba` | Computed from predicted labels. | Computed from `decision_function`. |
+| Grid search in one step of a list | Tunes that step on rows that earlier steps already changed. | Tunes the whole pipeline and keeps the rows of a group in the same fold. Scores with `tuning_scoring`, or else with balanced accuracy if a step resamples. |
+| SHAP summaries | Multiplied by the accuracy of each split, or by its explained variance for regression. | Not multiplied. |
+
+The revised comparison with the null model is also saved in the statistics pickle of every
+run, under `null_model_test`.
+
+### Permutation test
+
+By default, the labels are shuffled 1000 times (`n_permutations`). Each time, every model is
+fit and scored on all splits, and the mean score is kept. The p-value is the share of these
+means that reach the mean score of the data model, counting the data model itself (Ojala &
+Garriga, 2010). It replaces the comparison with chance on the diagonal of the statistics
+figure, with a Holm correction across models.
+
+- The smallest possible p-value is `1 / (n_permutations + 1)`.
+- Each model needs `n_permutations * n_splits` extra fits: 50,000 with 50 splits. The number
+  is shown when a run starts.
+- The example specs use 20 permutations to stay fast. Use at least 1000 for results you
+  report.
+- If every group has a single label, labels are shuffled between groups.
+- If labels vary within groups, the test is not valid: p-values are too small if labels are
+  more alike within groups (15% false positives at the 0.05 level in one simulation). The
+  corrected t-test is then used instead, unless the spec sets `n_permutations`.
+
+### Undefined scores
+
+ROC AUC and average precision are undefined when the test rows lack a class. These splits are
+left out and counted in a warning and in the `splits_used` column of the corrected interval
+table. If fewer than half of the splits are defined, tests and intervals are NaN. `stratify`
+makes undefined scores less likely.
+
+With more than two classes, both metrics are the unweighted mean over classes, each against
+all others.
+
+### Seeds
+
+Steps with a `random_state` that the spec leaves unset are seeded with the split number, and
+the final model with 0, so that repeated runs agree.
 
 ## `clf_info` specification
 
@@ -172,6 +275,18 @@ for example with SMOTE:
   ]
 ```
 
+- *revised_statistics* (optional, default `true`): Boolean indicating whether to use the
+  corrections described in **Statistics** below.
+- *tuning_scoring* (optional): scikit-learn scoring name for grid searches, such as
+  `"roc_auc"`. Needs `revised_statistics`.
+- *stratify* (optional, default `"auto"`): Whether to keep the same proportion of each class
+  in every split. `"auto"` does so if all models are classifiers and otherwise splits at
+  random; `true` raises an error where it is not possible; `false` turns it off. With
+  `group_var`, whole groups are drawn, which needs one label per group.
+- *n_permutations* (optional, default `1000`): Number of complete runs with shuffled labels
+  for the comparison with chance. It applies when `permute` includes `true`. Use a small
+  number, or `0`, while testing a spec. See **Permutation test** below.
+
 Alternatively, most scikit-learn classifiers accept a `class_weight` parameter
 (e.g., `{"class_weight": "balanced"}`) as a resampling-free way to handle
 imbalanced classes. `imbalanced-learn`'s samplers are classification-only (they
@@ -179,19 +294,31 @@ reject a continuous target); for a skewed regression target (e.g., rare extreme
 values), use the top-level `balance_target` option instead, which weights samples
 by inverse target-density rather than resampling.
 
+### Specs written for older scikit-learn releases
+
+These settings were removed from scikit-learn and are translated when a spec is read:
+
+- `penalty` in `LogisticRegression` and `LogisticRegressionCV` becomes `l1_ratio` or `l1_ratios`.
+- `normalize` in linear models is dropped with a warning when the model is given on its own,
+  because its features are already standardized. In a list of steps it is an error.
+
+A `penalty` inside a grid search must be changed to `l1_ratio` by hand.
+`SVC` with `"probability": true` works until scikit-learn 1.11.
+
 ## Example specification:
 
 ```
 {"filename": "breast_cancer.csv",
- "x_indices": ["radius_mean", "texture_mean","perimeter_mean", "area_mean", "smoothness_mean",
-       "compactness_mean", "concavity_mean", "concave points_mean",
-       "symmetry_mean", "fractal_dimension_mean", "radius_se",
-       "texture_se", "perimeter_se", "area_se", "smoothness_se",
-       "compactness_se", "concavity_se", "concave points_se",
-       "symmetry_se", "fractal_dimension_se", "radius_worst",
-       "texture_worst", "perimeter_worst", "area_worst",
-       "smoothness_worst", "compactness_worst", "concavity_worst",
-       "concave points_worst", "symmetry_worst", "fractal_dimension_worst"],
+ "x_indices": ["mean radius", "mean texture", "mean perimeter",
+       "mean area", "mean smoothness", "mean compactness",
+       "mean concavity", "mean concave points", "mean symmetry",
+       "mean fractal dimension", "radius error", "texture error",
+       "perimeter error", "area error", "smoothness error",
+       "compactness error", "concavity error", "concave points error",
+       "symmetry error", "fractal dimension error", "worst radius",
+       "worst texture", "worst perimeter", "worst area",
+       "worst smoothness", "worst compactness", "worst concavity",
+       "worst concave points", "worst symmetry", "worst fractal dimension"],
  "target_vars": ["target"],
  "group_var": null,
  "n_splits": 100,
@@ -204,7 +331,7 @@ by inverse target-density rather than resampling.
    ["sklearn.tree", "DecisionTreeClassifier", {"max_depth": 5}]],
  ["sklearn.ensemble", "RandomForestClassifier", {"n_estimators": 100}],
  ["sklearn.ensemble", "ExtraTreesClassifier", {"n_estimators": 100, "class_weight": "balanced"}],
- ["sklearn.linear_model", "LogisticRegressionCV", {"solver": "liblinear", "penalty": "l1"}],
+ ["sklearn.linear_model", "LogisticRegressionCV", {"solver": "liblinear", "l1_ratios": [1.0]}],
  ["sklearn.neural_network", "MLPClassifier", {"alpha": 1, "max_iter": 1000}],
  ["sklearn.svm", "SVC", {"probability": true},
   [{"kernel": ["rbf", "linear"], "C": [1, 10, 100, 1000]}]],
@@ -227,7 +354,6 @@ by inverse target-density rather than resampling.
 
 ## Output:
 The workflow will output:
-<<<<<<< HEAD
 - `results-{timestamp}.pkl` containing 1 list per model used. For example, if the `pkl` file is
 assigned to variable `results`, the models are accessed through `results[0]` to `results[N]`.
  If `permute: [false,true]` then it will output the model trained on the labels first (`results[0]`) and the model trained on the permuted labels second (`results[1]`). If there is an additional model, these will be accessed through `results[2]` (labels) and `results[3]` (permuted).
@@ -252,17 +378,6 @@ assigned to variable `results`, the models are accessed through `results[0]` to 
         `{'ml_wf.clf_info':['sklearn.linear_model', 'LogisticRegression', {'penalty': 'l2'}], 'ml_wf.permute': True}`
 
     - `pydra Result obj` accessed through `results[0][1].output`:
-=======
-- `results-{timestamp}.pkl` containing 1 list per model used. For example, if
-assigned to variable `results`, it is accessed through `results[0]` to `results[N]`
-(e.g., if `permute: [true,false]` then it will output the model trained on permuted labels first `results[0]` and the model trained on the labels
-second `results[1]`. If there is an additional model, these will be accessed through `results[2]` and `results[3]`).
-Each model contains:
-    - `dict` accessed through `results[0][0]` with model information:
-     `{'ml_wf.clf_info': ['sklearn.neural_network', 'MLPClassifier',
-         {'alpha': 1, 'max_iter': 1000}], 'ml_wf.permute': False}`
-    - `pydra Result obj` accessed through `results[0][1]` with attribute `output`
->>>>>>> ea2092bb5f199aa6ff83f25f863d3652f824f6af
       which itself has attributes:
         - `feature_names`: from the columns of the data csv.
 
@@ -272,7 +387,7 @@ Each model contains:
 
           `['mean radius', 'mean texture', 'mean perimeter', 'mean area', ... ]`
 
-          And the following attributes organized in *n_splits* lists for *n_splits* bootstrapping samples:
+          And the following attributes organized in *n_splits* lists for *n_splits* train-test splits:
         - `output`: *n_splits* lists, each one with two lists for true and predicted labels.
         - `score`: *n_splits* lists each one containing M different metric scores.
 
@@ -324,29 +439,79 @@ Each model contains:
 - One figure per metric with performance distribution across splits (with or
 without null distribution trained on permuted labels)
 - `performance_table-{timestamp}` folder:
-  - `test-performance-table_{metric}_all-splits_{timestamp).csv` with the test performance of each the model/s trained on each bootstrapping split and median score
-  - `test-performance-table_{metric}_with-95interval_{timestamp}.csv` with the median score and 95% interval across splits (not a true confidence interval, since splits are overlapping bootstrap resamples rather than independent draws) and median score of null model if available: `median score [95% interval; median null score]`
-- `stats-{metric}-{timestamp}.png`: one figure per any metric with the word `score` in it, containing a one tailed statistical comparison(row > column) of models using an empirical p-value, a common and effective measure for evaluating classifier performance (see Definition 1 in Ojala & Garriga, 2010) as implemented in [sklearn](https://github.com/scikit-learn/scikit-learn/blob/2beed5584/sklearn/model_selection/_validation.py#L1062). Annotation = p-value, color = significant over alpha level of 0.05.  The p-value represents the fraction of column-model scores where the row-model classifier had a higher mean performance (e.g., a p-value of 0.02 indicates that the mean score of a row model is higher than 98% of column-model scores). Data model vs. null model is displayed on the diagonal. The actual numeric values are stored in a correspondingly named pkl file.
+  - `test-performance-table_{metric}_all-splits_{timestamp).csv` with the test performance of each the model/s trained on each train-test split and median score
+  - `test-performance-table_{metric}_with-95interval_{timestamp}.csv` with the median score and 95% interval across splits (not a true confidence interval, because the splits overlap) and median score of null model if available: `median score [95% interval; median null score]`
+  - `test-performance-table_{metric}_corrected-ci_{timestamp}.csv` with the mean score and a 95% confidence interval that allows for the overlap between splits (Nadeau & Bengio, 2003). It describes the modeling procedure, not the final model.
+- `stats-{metric}-{timestamp}.png`: one figure for each metric with the word `score` in its
+  name. Annotations are p-values; color marks results below 0.05.
+  - Off the diagonal, two models are compared with a two-sided corrected resampled t-test
+    (Nadeau & Bengio, 2003) on their per-split score differences. A Holm correction covers
+    all pairs. The test allows for the overlap between splits but is slightly liberal: in
+    simulations with two equal models at the 0.05 level, it rejected in about 7% to 8% of runs
+    with 100 rows and 6% with 200.
+  - On the diagonal, each model is compared with chance by a permutation test, or by a
+    corrected t-test against its null model if there are no permutations. See
+    **Statistics**.
+  - The numeric values are stored in a pickle with the same name.
 - `shap-{timestamp}` dir
     - SHAP values are computed for each prediction in each split's test set
-    (e.g., 30 bootstrapping splits with 100 prediction will create (30,100) array).
+    (e.g., 30 train-test splits with 100 prediction will create (30,100) array).
      The mean is taken across predictions for each split (e.g., resulting in a
-     (64,30) array for 64 features and 30 bootstrapping samples).
+     (64,30) array for 64 features and 30 train-test splits).
     - For binary classification, a more accurate display of feature importance
     obtained by splitting predictions into TP, TN, FP, and FN, which in turn can
     allow for error auditing (i.e., what a model pays attention to when making
     incorrect/false predictions)
         - `quadrant_indexes.pkl`: The TP, TN, FP, FN indexes are saved in  as a
         `dict` with one `key` per model (permuted models without SHAP values will
-        be skipped automatically), and each key `values` being a bootstrapping split.
+        be skipped automatically), and each key `values` being a train-test split.
         - `summary_values_shap_{model_name}_{prediction_type}.csv` contains all
         SHAP values and summary statistics ranked by the mean SHAP value across
-        bootstrapping splits. A sample_n column can be empty or NaN if this split
+        train-test splits. A sample_n column can be empty or NaN if this split
         did not have the type of prediction in the filename (e.g., you may not
         have FNs or FPs in a given split with high performance).
         - `summary_shap_{model_name}_{plot_top_n_shap}.png` contains SHAP value
         summary statistics for all features (set to 1.0) or only the top N most
         important features for better visualization.
+
+## Significance testing (experimental)
+
+`pydra_ml.sharp_test` compares two models with the SHARP (Split-HAlf RePeated) test of
+[Zeng et al. (2026)](https://doi.org/10.64898/2026.05.17.724301). Each repetition splits the
+data into two halves and cross-validates both models within each half. The two halves share
+no data, which allows the correlation between repetitions to be estimated rather than
+assumed, as the corrected t-test does.
+
+```python
+from pydra_ml.sharp_test import sharp_compare
+
+result = sharp_compare(
+    X, y,
+    clf_info_1=("sklearn.ensemble", "RandomForestClassifier", {"n_estimators": 100}),
+    clf_info_2=("sklearn.linear_model", "LogisticRegression"),
+    metric="roc_auc_score",
+    groups=groups,  # optional: keeps the rows of a group together
+    n_repeats=30,
+    n_folds=5,
+    experimental=True,
+)
+print(result.mean_diff, result.p_value, result.ci, result.rho)
+```
+
+Classifiers are stratified where possible. Metrics are computed as in the workflow. If you
+already have score differences for the two halves, call `sharp_test` on its own.
+
+It is experimental and is not part of the workflow, for these reasons:
+
+- **Models train on less data.** With 5 folds, each model trains on 40% of the rows. The
+  better model at that size may not be the better one with all the data.
+- **It is conservative.** In simulations it never clearly exceeded 5% false positives, but it
+  rarely detects a difference if the correlation between repetitions (`result.rho`) is
+  small. A non-significant result is weak evidence. See the tables in
+  `pydra_ml/sharp_test.py`.
+- **The method is a preprint** that has not been peer reviewed. Results match the reference
+  values that its authors publish with their package,
+  [sharp-cv](https://github.com/TianCZeng/sharp-cv).
 
 ## Debugging
 
@@ -362,7 +527,7 @@ Install repo in developer mode:
 ```
 git clone https://github.com/nipype/pydra-ml.git
 cd pydra-ml
-pip install -e .[dev]
+uv pip install -e '.[dev]'
 ```
 
 It is also useful to install pre-commit, which takes care of styling when

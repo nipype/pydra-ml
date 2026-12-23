@@ -233,3 +233,19 @@ def test_workflow_sees_csv_edited_in_place(tmp_path, monkeypatch):
         result = run_workflow(gen_workflow(inputs, cache_dir=cache), "debug", {})
         names.append(result.outputs.feature_names[0])
     assert [n[0].split("_")[0] for n in names] == ["first", "second"]
+
+
+def test_fitting_computes_no_digest(monkeypatch):
+    from sklearn.model_selection import GridSearchCV
+
+    import pydra_ml.tasks as tasks
+
+    calls = []
+    digest = tasks._fit_digest
+    monkeypatch.setattr(tasks, "_fit_digest", lambda e: calls.append(e) or digest(e))
+    X = _data()
+    pipe = build_pipeline(CLF_INFO["logistic"])
+    GridSearchCV(pipe, {"LogisticRegression__tol": [1e-4, 1e-3]}, cv=2).fit(
+        X, X[:, 0] > 0
+    )
+    assert calls == []

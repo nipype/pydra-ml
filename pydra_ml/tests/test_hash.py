@@ -190,3 +190,46 @@ def test_set_params_after_fit_changes_hash():
     before = hash_function(model)
     model.set_params(LogisticRegression__tol=0.5)
     assert hash_function(model) != before
+
+
+def _rewrite(csv, text, edit):
+    """Write ``text`` to ``csv`` as the ``edit``-th in-place edit, each 1 s after the last."""
+    csv.write_text(text)
+    stat = csv.stat()
+    # 1 s steps are coarser than any filesystem's mtime resolution
+    os.utime(csv, ns=(stat.st_atime_ns, stat.st_mtime_ns + edit * 10**9))
+
+
+def test_workflow_sees_csv_edited_in_place(tmp_path, monkeypatch):
+    from pydra_ml.classifier import gen_workflow, run_workflow
+
+    monkeypatch.chdir(tmp_path)
+    source = os.path.join(os.path.dirname(__file__), "data", "breast_cancer.csv")
+    with open(source) as f:
+        header, body = f.read().split("\n", 1)
+    csv, cache, names = tmp_path / "data.csv", tmp_path / "cache", []
+    for edit, prefix in enumerate(("first", "second")):
+        columns = [c if c == "target" else f"{prefix}_{c}" for c in header.split(",")]
+        _rewrite(csv, ",".join(columns) + "\n" + body, edit)
+        inputs = {
+            "filename": str(csv),
+            "x_indices": [0, 1],
+            "target_vars": ("target",),
+            "group_var": None,
+            "n_splits": 2,
+            "test_size": 0.2,
+            "clf_info": [("sklearn.linear_model", "LogisticRegression")],
+            "permute": [False],
+            "gen_feature_importance": False,
+            "gen_permutation_importance": False,
+            "permutation_importance_n_repeats": 5,
+            "permutation_importance_scoring": "accuracy",
+            "gen_shap": False,
+            "nsamples": 15,
+            "l1_reg": "aic",
+            "plot_top_n_shap": 16,
+            "metrics": ["accuracy_score"],
+        }
+        result = run_workflow(gen_workflow(inputs, cache_dir=cache), "debug", {})
+        names.append(result.outputs.feature_names[0])
+    assert [n[0].split("_")[0] for n in names] == ["first", "second"]

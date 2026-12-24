@@ -25,6 +25,7 @@ classifiers = [
 ]
 dependencies = [
     "pydra >= 1.0a12",
+    "cloudpickle",
     "psutil",
     "numpy",
     "pandas",

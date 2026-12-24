@@ -79,7 +79,10 @@ pydraml -s specification.json -p dask "address=tcp://host:8786"
 - Wrap arrays and data frames in `tasks.Data` before returning them from a task, and call
   `unwrap` in the task that uses them. pydra compares inputs with `!=` when it reports a
   failed task; a bare array breaks that and leaves the run waiting forever.
-- Fitted pipelines are identified to pydra by `fit_digest_`, set right after fitting.
+- Estimators are identified to pydra by a content digest of their class, parameters and
+  fitted state (`tasks._fit_digest`). `_fit_pipeline` stores it as `fit_digest_` once fitting
+  is done; `StampedPipeline` (what `build_pipeline` returns) drops it on every fit and in
+  `set_params`. Refitting a single step in place does not drop it.
 - Features are a float array, or a data frame with float and category columns when the
   spec sets `categorical_vars`.
 
